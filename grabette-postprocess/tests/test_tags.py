@@ -63,3 +63,13 @@ def test_episode_tags_combined_dedup_and_order(tmp_path):
     ]}))
     r = TrajectoryReport(name="x", n_tracked=1, tracking_pct=100.0)  # tracking_lost
     assert episode_tags(tmp_path, r) == [TAG_FIXED_GRIPPER, TAG_TRACKING_LOST]
+
+
+def test_fusion_tags():
+    from grabette_postprocess.checks.tags import TAG_FUSION_FAILED, fusion_tags
+    assert fusion_tags(None) == [TAG_FUSION_FAILED]
+    rep = {"hands": {
+        "right": {"sources": {"slam": 90, "unregistered": 10, "held": 0}},
+        "left": {"sources": {"slam": 95, "held": 5}}}}
+    assert fusion_tags(rep) == ["left_pose_held", "right_pose_unregistered"]
+    assert fusion_tags({"hands": {"left": {"sources": {"slam": 10}}}}) == []

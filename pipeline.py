@@ -269,9 +269,75 @@ def episode_label(ep: Path) -> str:
     return f"{ep.parent.name}/{ep.name}" if ep.name in ROLE_SLOTS else ep.name
 
 
+def _fuse_recording(item):
+    """ArUco-fuse one recording (runs in a worker thread): every SLAM arm's
+    trajectory registered into the left (else first) arm's world via the
+    casquette cube tracking, with the lost frames filled. Writes FUSED_CSV next
+    to each arm's trajectory. Returns ((ep_id, report | None), log_lines); None
+    when the fusion failed — the arms then keep their raw SLAM poses."""
+    from grabette_postprocess.aruco_cube.slam_fusion import fuse_recording
+    from grabette_postprocess.checks.tags import fusion_tags
+
+    ep_id, group = item
+    arms = {r: group[r] for r in sorted(group) if r not in ("casquette",)}
+    try:
+        report = fuse_recording(arms, group["casquette"], write=True,
+                                verbose=False).report()
+    except Exception as e:  # one bad recording must never abort the build
+        return (ep_id, None), [f"  ⚠️ {ep_id}: ArUco fusion failed ({e}) — "
+                               "raw SLAM poses kept, arms in separate worlds"]
+    parts = []
+    for hand, h in report["hands"].items():
+        src = {k: v for k, v in h["sources"].items() if v}
+        pct = 100 * src.get("slam", 0) / max(h["frames"], 1)
+        rest = ", ".join(f"{k}={v}" for k, v in src.items() if k != "slam")
+        parts.append(f"{hand} slam {pct:.0f}%" + (f" ({rest})" if rest else ""))
+    seams = [(s.get(f"{k}_deg", 0.0), s.get(f"{k}_mm", 0.0))
+             for s in report.get("seams", []) for k in ("before", "after")
+             if f"{k}_deg" in s]
+    tags = fusion_tags(report)
+    line = f"  ✓ {ep_id}: fused — {'; '.join(parts)}"
+    if seams:
+        deg, mm = max(seams, key=lambda x: x[1])
+        line += f"; worst seam {deg:.1f}° / {mm:.0f} mm"
+    if tags:
+        line += f" [{', '.join(tags)}]"
+    return (ep_id, report), [line]
+
+
+def fuse_recordings(groups, log=print, should_stop=None, on_progress=None,
+                    gate=None) -> dict:
+    """ArUco-fuse every recording that has a casquette stream, in parallel.
+
+    groups: {episode_id: {role: arm_dir}} as built by build_recordings (the
+        casquette dir under "casquette"). Stale FUSED_CSVs are removed first, so
+        a recording whose fusion fails (or that has no casquette) is never built
+        from an older run's output.
+    Returns {episode_id: report | None} for the recordings with a casquette
+    (None = fusion failed)."""
+    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+
+    for group in groups.values():
+        for role, d in group.items():
+            if role != "casquette":
+                (Path(d) / FUSED_CSV).unlink(missing_ok=True)
+    items = [(ep_id, g) for ep_id, g in sorted(groups.items())
+             if "casquette" in g and any(r != "casquette" for r in g)]
+    if not items:
+        return {}
+    log(f"ArUco fusion of {len(items)} recording(s) (casquette cube tracking)…")
+    results = _run_parallel(items, _fuse_recording, log, on_progress, "fusion",
+                            gate, should_stop)
+    reports = dict(results)
+    n_ok = sum(r is not None for r in reports.values())
+    log(f"ArUco fusion: {n_ok}/{len(items)} recording(s) fused")
+    return reports
+
+
 def build_recordings(target_repo, task, root, episodes, report_by_ep,
                      roles=None, source_user=None, log=print, keep=None,
-                     declined=()) -> list:
+                     declined=(), should_stop=None, on_progress=None,
+                     gate=None) -> list:
     """Build the LeRobot dataset on disk from the kept episode dirs, picking the
     schema from the raw layout. Shared by the UI run (build_lerobot) and the
     headless REST run so both produce the SAME dataset for the same raw input.
@@ -288,10 +354,16 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     keep: optional content to keep (CONTENT_OPTIONS keys, see content_kwargs);
         None = no choice (depth kept, right / IMU only when every episode has them).
 
+    When the recordings carry a casquette stream, the arms are first ArUco-fused
+    (fuse_recordings): the dataset then holds every hand in the left hand's
+    world with the SLAM gaps filled, plus a per-frame `pose_source` (see
+    dataset.build_dataset_multi) and fusion tags (checks.tags.fusion_tags).
+    should_stop / on_progress / gate: as in _run_parallel, for that phase.
+
     Returns the list of built recordings (recording ids in the role layout,
     episode dirs in the flat one); callers use its length as the episode count.
     """
-    from grabette_postprocess.checks.tags import episode_tags
+    from grabette_postprocess.checks.tags import episode_tags, fusion_tags
     from grabette_postprocess.dataset import build_dataset, build_dataset_multi
 
     content_kwargs(keep)  # validate before any work
@@ -334,12 +406,21 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     if not groups:
         raise RuntimeError(
             f"No recording has all the arms ({'+'.join(roles)}) — nothing to push.")
+    fusion = {}
+    if "casquette" in roles:
+        fusion = fuse_recordings(groups, log=log, should_stop=should_stop,
+                                 on_progress=on_progress, gate=gate)
+        if should_stop and should_stop():
+            raise RuntimeError("Stopped by user — nothing pushed.")
+        if on_progress:
+            on_progress(0, 0, "build")  # back from the fusion phase
     # Tags keyed by recording id, prefixed by role so filtering stays attributable
     # per arm (e.g. left_tracking_lost). Observer arms (casquette) have no SLAM
-    # report, so they contribute no tags.
+    # report; their contribution is the fusion outcome (already hand-prefixed).
     tags_by_recording = {
         ep_id: [f"{role}_{t}" for role in sorted(group) if role not in ("casquette",)
                 for t in episode_tags(group[role], report_by_ep.get(group[role]))]
+               + (fusion_tags(fusion[ep_id]) if ep_id in fusion else [])
         for ep_id, group in groups.items()
     }
     content, lines = content_plan(
@@ -724,7 +805,8 @@ def build_lerobot(dataset_dir, target_repo, task, root, log=print,
     report_by_ep = {ep: report for ep, report in results}
     return build_recordings(target_repo, task, root, processed, report_by_ep,
                             source_user=source_user, log=log, keep=keep,
-                            declined=declined)
+                            declined=declined, should_stop=should_stop,
+                            on_progress=on_progress, gate=gate)
 
 
 def push_lerobot(target_repo, task, root, n_episodes, to_branch=False,

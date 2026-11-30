@@ -302,3 +302,56 @@ def test_depth_camera_model_fallbacks(tmp_path):
     assert depth_camera_model(ep) == "oakd"
     _set_camera(ep, "gemini305")  # metadata wins
     assert depth_camera_model(ep) == "gemini305"
+
+
+# --- ArUco fusion: casquette observer + fused trajectories ---------------------------
+
+def _make_casquette(d):
+    d.mkdir(parents=True)
+    _write_video(d / "raw_video.mp4", N)
+    (d / "frame_timestamps.json").write_text(json.dumps(TS_MS))
+    return d
+
+
+def test_build_dataset_multi_fused_poses(tmp_path):
+    """With a casquette, actions come from the fused CSV when the fusion step
+    wrote one, `pose_source` carries its per-frame codes, and an arm without a
+    fused CSV is marked raw (-1) and makes the episode's pose_frame "raw"."""
+    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+    from grabette_postprocess.dataset import POSE_SOURCES, build_dataset_multi
+
+    groups = {}
+    for rec in ("rec0", "rec1"):
+        g = {r: _add_depth(_make_episode(tmp_path / rec / r)) for r in ("left", "right")}
+        g["casquette"] = _make_casquette(tmp_path / rec / "casquette")
+        groups[rec] = g
+    # rec0: both arms fused (right shifted by 1 m, two cube-filled frames);
+    # rec1: fusion failed, no fused CSV.
+    for r in ("left", "right"):
+        df = pd.read_csv(groups["rec0"][r] / "camera_trajectory.csv")
+        df["source"] = "slam"
+        if r == "right":
+            df["y"] += 1.0
+            df.loc[1:2, "source"] = "cube_direct"
+        df.to_csv(groups["rec0"][r] / FUSED_CSV, index=False)
+
+    root = tmp_path / "ds"
+    build_dataset_multi("test/grabette_fused", groups, ["left", "right", "casquette"],
+                        task="pick", fps=30, root=root, depth_size=(DEPTH_H, DEPTH_W))
+
+    from lerobot.datasets import LeRobotDataset
+    ds = LeRobotDataset("test/grabette_fused", root=root)
+    assert ds.meta.features["pose_source"]["names"] == ["left_pose_source",
+                                                        "right_pose_source"]
+    eps = [ds.meta.episodes[i] for i in range(2)]
+    assert [e["pose_frame"] for e in eps] == ["fused", "raw"]
+
+    cube = POSE_SOURCES.index("cube_direct")
+    rows = [ds[i] for i in range(len(ds))]
+    ep0 = [r for r in rows if int(r["episode_index"]) == 0]
+    ep1 = [r for r in rows if int(r["episode_index"]) == 1]
+    assert [float(r["pose_source"][1]) for r in ep0] == [0, cube, cube, 0]
+    assert all(float(r["pose_source"][0]) == 0 for r in ep0)
+    assert all(np.isclose(float(r["action"][9]), 1.0) for r in ep0)   # right y, fused
+    assert all((r["pose_source"] == -1).all() for r in ep1)
+    assert all(np.isclose(float(r["action"][9]), 0.0) for r in ep1)   # raw SLAM

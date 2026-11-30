@@ -303,6 +303,9 @@ def _run(source_repo, target_repo, task, run_sync, keep, oauth_token, to_branch,
         elif phase == "slam":
             f = 0.30 + 0.55 * (done / total if total else 1.0)
             lbl = f"SLAM {done}/{total}" if total else "SLAM"
+        elif phase == "fusion":
+            f = 0.85 + 0.03 * (done / total if total else 1.0)
+            lbl = f"ArUco fusion {done}/{total}" if total else "ArUco fusion"
         elif phase == "build":
             f, lbl = 0.88, "building dataset"
         elif phase == "push":
