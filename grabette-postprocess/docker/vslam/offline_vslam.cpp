@@ -15,7 +15,11 @@
  * directly, with the exact same logic as RTABMapVIO::syncCB / initialize().
  *
  * Usage:
- *   ./offline_vslam <recording_dir> [output_poses.csv]
+ *   ./offline_vslam <recording_dir> [output_poses.csv] [--odom-reset-countdown N]
+ *
+ *   --odom-reset-countdown N  frames to stay lost before odometry resets from
+ *                             the last known pose (RTAB-Map Odom/ResetCountdown,
+ *                             default 1; 0 never resets).
  *
  * Build (standalone, no cmake needed):
  *   See build_offline_vslam.sh
@@ -35,11 +39,11 @@
 
 #include <Eigen/Geometry>
 
-#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -60,13 +64,40 @@ static std::string frameName(int idx) {
 }
 
 int main(int argc, char** argv) {
-    if(argc < 2) {
-        std::cerr << "Usage: offline_vslam <recording_dir> [output_poses.csv]\n";
+    const char* usage =
+        "Usage: offline_vslam <recording_dir> [output_poses.csv] "
+        "[--odom-reset-countdown N]\n";
+    // Once lost, F2M odometry does not re-register on its own: it waits for
+    // this many frames, then resets from the last known pose. The old value,
+    // 30, turned every brief failure (e.g. one blurred frame during a fast
+    // wrist turn) into a full second of frozen pose; 1 resets on the next frame.
+    int odomResetCountdown = 1;
+    std::vector<std::string> positional;
+    for(int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if(arg == "--odom-reset-countdown") {
+            if(i + 1 >= argc) { std::cerr << usage; return 1; }
+            try {
+                odomResetCountdown = std::stoi(argv[++i]);
+            } catch(const std::exception&) {
+                std::cerr << "Invalid --odom-reset-countdown: " << argv[i] << "\n";
+                return 1;
+            }
+            if(odomResetCountdown < 0) {
+                std::cerr << "--odom-reset-countdown must be >= 0\n";
+                return 1;
+            }
+        } else {
+            positional.push_back(arg);
+        }
+    }
+    if(positional.empty() || positional.size() > 2) {
+        std::cerr << usage;
         return 1;
     }
 
-    const std::string dir        = std::string(argv[1]);
-    const std::string posesPath  = (argc > 2) ? argv[2] : dir + "/poses.csv";
+    const std::string dir        = positional[0];
+    const std::string posesPath  = (positional.size() > 1) ? positional[1] : dir + "/poses.csv";
     const auto path = [&](const std::string& rel) { return dir + "/" + rel; };
 
     ULogger::setType(ULogger::kTypeConsole);
@@ -207,25 +238,21 @@ int main(int argc, char** argv) {
     // 4. Odometry
     // -----------------------------------------------------------------------
     rtabmap::ParametersMap params;
-    // Odom/ResetCountdown: consecutive lost frames before odometry resets to
-    // its last pose with a fresh local map. rtabmap's default (0) never
-    // resets, so a lost odometry would stay lost. While waiting, odometry may
-    // re-attach to its old local map without a break, but nothing tracks the
-    // motion; on reset that unseen motion is lost and the next segment starts
-    // offset. 30 (1 s) came from the Luxonis rtabmap_vio.cpp example (OAK
-    // camera, IMU guess, brief losses). The Gemini 305 has no IMU, and
-    // re-attachment never happened in our data, so waiting only lost motion:
-    // ~7deg/21mm per gap with 1 vs 54-82deg/140-152mm with 10-30. On the 50
-    // open-grey-bottle episodes, 1 cut right-hand lost frames 1511 -> 244 and
-    // raw SLAM p90 hand-to-hand error 43deg/105mm -> 12deg/42mm (gaps are then
-    // short and filled by the ArUco cube fusion). Revisit (rerun the 1 vs 30
-    // test) for a camera with an IMU. Override with ODOM_RESET_COUNTDOWN.
-    {
-        const char* rc = std::getenv("ODOM_RESET_COUNTDOWN");
-        const std::string countdown = (rc && *rc) ? rc : "1";
-        params[rtabmap::Parameters::kOdomResetCountdown()] = countdown;
-        std::cout << "Odom/ResetCountdown = " << countdown << "\n";
-    }
+    // Odom/ResetCountdown (--odom-reset-countdown, default 1): consecutive lost
+    // frames before odometry resets to its last pose with a fresh local map.
+    // rtabmap's default (0) never resets, so a lost odometry would stay lost.
+    // While waiting, odometry may re-attach to its old local map without a
+    // break, but nothing tracks the motion; on reset that unseen motion is
+    // lost and the next segment starts offset. 30 (1 s) came from the Luxonis
+    // rtabmap_vio.cpp example (OAK camera, IMU guess, brief losses). The
+    // Gemini 305 has no IMU, and re-attachment never happened in our data, so
+    // waiting only lost motion: ~7deg/21mm per gap with 1 vs 54-82deg/
+    // 140-152mm with 10-30. On the 50 open-grey-bottle episodes, 1 cut
+    // right-hand lost frames 1511 -> 244 and raw SLAM p90 hand-to-hand error
+    // 43deg/105mm -> 12deg/42mm (gaps are then short and filled by the ArUco
+    // cube fusion). Revisit (rerun the 1 vs 30 test) for a camera with an IMU.
+    params[rtabmap::Parameters::kOdomResetCountdown()] = std::to_string(odomResetCountdown);
+    std::cout << "Odom/ResetCountdown: " << odomResetCountdown << "\n";
     auto odom = rtabmap::Odometry::create(params);
 
     // -----------------------------------------------------------------------
