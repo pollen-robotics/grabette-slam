@@ -401,7 +401,7 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     for ep_id in sorted(groups):
         missing = [r for r in roles if r not in groups[ep_id]]
         if missing:
-            log(f"  • Skipping {ep_id}: missing arm(s) {', '.join(missing)}")
+            log(f"  • Skipping {ep_id}: missing stream(s) {', '.join(missing)}")
             groups.pop(ep_id)
     if not groups:
         raise RuntimeError(
@@ -423,8 +423,14 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
                + (fusion_tags(fusion[ep_id]) if ep_id in fusion else [])
         for ep_id, group in groups.items()
     }
+    # Optional streams (depth, right image, IMU) are per SLAM arm only: the
+    # builder never reads them from an observer (casquette), so counting its dir
+    # would report it as an arm "without depth, to be skipped" and an "unknown"
+    # depth camera.
+    from grabette_postprocess.dataset import OBSERVER_ROLES
     content, lines = content_plan(
-        [group[r] for group in groups.values() for r in roles], keep,
+        [group[r] for group in groups.values() for r in roles
+         if r not in OBSERVER_ROLES], keep,
         unit="arm recording", declined=declined)
     _log_content(lines, log)
     log(f"Building LeRobot dataset ({'+'.join(roles)}) from "

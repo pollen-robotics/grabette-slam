@@ -321,7 +321,7 @@ def test_build_dataset_multi_fused_poses(tmp_path):
     from grabette_postprocess.dataset import POSE_SOURCES, build_dataset_multi
 
     groups = {}
-    for rec in ("rec0", "rec1"):
+    for rec in ("rec0", "rec1", "rec2"):
         g = {r: _add_depth(_make_episode(tmp_path / rec / r)) for r in ("left", "right")}
         g["casquette"] = _make_casquette(tmp_path / rec / "casquette")
         groups[rec] = g
@@ -334,6 +334,11 @@ def test_build_dataset_multi_fused_poses(tmp_path):
             df["y"] += 1.0
             df.loc[1:2, "source"] = "cube_direct"
         df.to_csv(groups["rec0"][r] / FUSED_CSV, index=False)
+    # rec2: fused, but the right hand has no cube link (own world)
+    for r in ("left", "right"):
+        df = pd.read_csv(groups["rec2"][r] / "camera_trajectory.csv")
+        df["source"] = "slam" if r == "left" else "unregistered"
+        df.to_csv(groups["rec2"][r] / FUSED_CSV, index=False)
 
     root = tmp_path / "ds"
     build_dataset_multi("test/grabette_fused", groups, ["left", "right", "casquette"],
@@ -343,8 +348,8 @@ def test_build_dataset_multi_fused_poses(tmp_path):
     ds = LeRobotDataset("test/grabette_fused", root=root)
     assert ds.meta.features["pose_source"]["names"] == ["left_pose_source",
                                                         "right_pose_source"]
-    eps = [ds.meta.episodes[i] for i in range(2)]
-    assert [e["pose_frame"] for e in eps] == ["fused", "raw"]
+    eps = [ds.meta.episodes[i] for i in range(3)]
+    assert [e["pose_frame"] for e in eps] == ["fused", "raw", "raw"]
 
     cube = POSE_SOURCES.index("cube_direct")
     rows = [ds[i] for i in range(len(ds))]

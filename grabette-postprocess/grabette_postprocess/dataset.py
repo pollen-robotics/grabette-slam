@@ -736,7 +736,8 @@ def build_dataset_multi(
     reference hand's world) when the fusion step wrote one, a per-role
     `pose_source` feature (POSE_SOURCES index, POSE_SOURCE_RAW = not fused) is
     added, and the episodes metadata gets a `pose_frame` column: "fused" when
-    every arm was fused, else "raw" (arms in separate SLAM worlds).
+    every arm is in the common frame, else "raw" (an arm not fused, or fused but
+    `unregistered`: still in its own SLAM world).
 
     groups: {episode_id: {role: arm_episode_dir}} — one entry per synchronized
         recording. A group missing any of `roles` is skipped (can't pair it).
@@ -826,7 +827,7 @@ def build_dataset_multi(
         group = groups[ep_id]
         missing = [r for r in roles if r not in group]
         if missing:
-            print(f"  Skipping {ep_id}: missing arm(s) {missing}")
+            print(f"  Skipping {ep_id}: missing stream(s) {missing}")
             continue
         print(f"\nProcessing {ep_id} ({'+'.join(roles)})...")
         try:
@@ -947,7 +948,9 @@ def build_dataset_multi(
         for r in slam_roles:
             camera_columns[f"{r}_depth_camera"][ep_id] = arms[r]["depth_camera"]
         if fused:
-            all_fused = all((arms[r]["pose_source"] != POSE_SOURCE_RAW).all()
+            # "unregistered" = fused, but left in that hand's own SLAM world
+            outside = (POSE_SOURCE_RAW, float(POSE_SOURCES.index("unregistered")))
+            all_fused = all(not np.isin(arms[r]["pose_source"], outside).any()
                             for r in slam_roles)
             camera_columns["pose_frame"][ep_id] = "fused" if all_fused else "raw"
         cams = ", ".join(f"{r}={arms[r]['depth_camera']}" for r in slam_roles)
