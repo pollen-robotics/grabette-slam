@@ -95,8 +95,8 @@ def to_grip_relative(pair: dict, T_gripL_cubeL: np.ndarray,
 
     T_gripL<-gripR = inverse(T_C<-gripL) @ T_C<-gripR, with
     T_C<-grip = T_C<-cube @ inverse(T_grip<-cube).  The grabette origin / SLAM
-    frame is the depth-left lens, so pass each hand's
-    `frame_from_urdf(urdf, "dcam_left", "aruco")` (= T_dcam_left<-aruco) and the
+    frame is the depth camera's own left eye, so pass each hand's
+    `default_cube_extrinsic(side)` (= T_dcam_left<-aruco from its URDF) and the
     result is T_dcamL<-dcamR, i.e. relative hand pose in the same frame SLAM uses.
     """
     T_C_gripL = pose_to_mat(pair["T_C_cubeL"]) @ invert(T_gripL_cubeL)

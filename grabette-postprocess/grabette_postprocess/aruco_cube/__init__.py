@@ -23,6 +23,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+
+from .. import grabette_names as names
 from ._intrinsics import load_fisheye_intrinsics
 from .bimanual import to_grip_relative, track_bimanual
 from .board_calibrate import calibrate_board
@@ -41,6 +44,7 @@ __all__ = [
     "default_intrinsics_path",
     "default_calib_path",
     "default_urdf_path",
+    "default_cube_extrinsic",
 ]
 
 
@@ -52,13 +56,25 @@ def default_intrinsics_path() -> Path:
 def default_urdf_path(side: str) -> Path:
     """Path to a vendored grabette URDF ('left'/'right').
 
-    A reference copy of the device URDF (authoritative home: pollen-robotics/
-    grabette). Carries the fixed `aruco` frame, so `frame_from_urdf(path,
-    "dcam_left", "aruco")` yields each hand's cube extrinsic.
+    A byte copy of the device URDF (authoritative home: pollen-robotics/
+    grabette, packages/grabette/urdf/grabette_<side>/robot.urdf, 2026-12-03
+    Onshape export r_grabette / l_grabette, with the dcam eyes moved 13.240 mm
+    back along their optical axis on 2026-12-07). Model names are side-prefixed
+    (grabette_postprocess.grabette_names); it carries the fixed `<s>_aruco`
+    frame, so `default_cube_extrinsic(side)` yields each hand's cube extrinsic.
     """
     if side not in ("left", "right"):
         raise ValueError(f"side must be 'left' or 'right', got {side!r}")
     return Path(__file__).parent / "data" / "urdf" / f"grabette_{side}.urdf"
+
+
+def default_cube_extrinsic(side: str) -> np.ndarray:
+    """T_dcam_left<-aruco (4x4) of a 'left'/'right' grabette, from its vendored
+    URDF: the grip<-cube extrinsic `to_grip_relative` takes, expressed in the
+    depth camera's left eye (the SLAM frame, stream dcam_left.mp4)."""
+    s = names.side_of(side)
+    return frame_from_urdf(str(default_urdf_path(side)),
+                           names.frame(s, "dcam_left"), names.frame(s, "aruco"))
 
 
 def default_calib_path(block: int) -> Path:
