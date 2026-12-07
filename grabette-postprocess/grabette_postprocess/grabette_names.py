@@ -16,6 +16,10 @@ image, i.e. the eye that records the stream `dcam_left.mp4` (the SLAM frame).
 On a right Grabette the camera is mounted upside down and its images rotated
 180 deg in capture; the 2026-12-03 model places `r_dcam_left` on that eye
 (before, the right model had dcam_left/dcam_right swapped, 18 mm apart).
+Depth: dcam frames moved 13.240 mm back along the optical axis by hand
+(2026-12-07, hand-eye; same value on the left, uncalibrated); re-apply with
+grabette-policy `robots/openarm/openarm_gripette_model/dcam_depth.py` after an
+Onshape re-export, or move into Onshape.
 """
 
 SIDES = ("r", "l")

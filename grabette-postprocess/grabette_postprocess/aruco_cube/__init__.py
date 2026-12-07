@@ -58,7 +58,8 @@ def default_urdf_path(side: str) -> Path:
 
     A byte copy of the device URDF (authoritative home: pollen-robotics/
     grabette, packages/grabette/urdf/grabette_<side>/robot.urdf, 2026-12-03
-    Onshape export r_grabette / l_grabette). Model names are side-prefixed
+    Onshape export r_grabette / l_grabette, with the dcam eyes moved 13.240 mm
+    back along their optical axis on 2026-12-07). Model names are side-prefixed
     (grabette_postprocess.grabette_names); it carries the fixed `<s>_aruco`
     frame, so `default_cube_extrinsic(side)` yields each hand's cube extrinsic.
     """
