@@ -140,7 +140,7 @@ def test_mono_static_head_bridge():
     """Single hand: only Tier 0 is possible; exact when the head does not move."""
     rng = np.random.default_rng(5)
     R, true_R, wR = make_hand(rng, "R", lost=[(60, 90)], moving_head=False)
-    res = fuse({"right": R})
+    res = fuse({"right": R}, bridge_max_gap=2.0)   # 1 s gap, above the default
     fr = res.hands["right"]
     assert res.registration[("right", 1)]["via"] == "bridge"
     assert_close(fr.T_ref_S, wR[0] @ true_R)
@@ -150,7 +150,7 @@ def test_mono_static_head_bridge():
 def test_mono_moving_head_bridge_is_approximate():
     rng = np.random.default_rng(6)
     R, true_R, wR = make_hand(rng, "R", lost=[(60, 90)], moving_head=True)
-    fr = fuse({"right": R}).hands["right"]
+    fr = fuse({"right": R}, bridge_max_gap=2.0).hands["right"]
     r, t = pose_dist(fr.T_ref_S[90:], wR[0] @ true_R[90:])
     # head moved during the gap: registered, but with an error (Tier 0 limit)
     assert r.max() < 30 and t.max() < 0.2
@@ -162,7 +162,7 @@ def test_unreachable_segment_is_aligned_by_continuity():
     last known pose; the lost frames in between are held."""
     rng = np.random.default_rng(7)
     R, true_R, _ = make_hand(rng, "R", lost=[(60, 90)], cube_hidden=[(0, 99)])
-    res = fuse({"right": R})
+    res = fuse({"right": R}, bridge_max_gap=2.0)
     assert res.registration[("right", 1)]["via"] == "unregistered"
     fr = res.hands["right"]
     assert (fr.source[:60] == "slam").all()
@@ -172,6 +172,21 @@ def test_unreachable_segment_is_aligned_by_continuity():
     rel = inv(fr.T_ref_S[90]) @ fr.T_ref_S[90:]
     assert_close(rel, inv(true_R[90]) @ true_R[90:])
     assert res.report()["hands"]["right"]["sources"]["interp"] == 30
+
+
+def test_long_gap_is_not_bridged_by_default():
+    """A 1 s gap is above bridge_max_gap (0.5 s): neither the head (bridge) nor
+    the hand (slam_aligned) is assumed still across it. The post-gap segment is
+    unregistered and its frames are held (flagged `held`, tagged downstream)."""
+    rng = np.random.default_rng(5)
+    R, _, _ = make_hand(rng, "R", lost=[(60, 90)], moving_head=False)
+    res = fuse({"right": R})
+    assert res.registration[("right", 1)]["via"] == "unregistered"
+    fr = res.hands["right"]
+    assert (fr.source[:60] == "slam").all()
+    assert (fr.source[90:] == "held").all()
+    assert not (fr.source == "slam_aligned").any()
+    assert res.report()["hands"]["right"]["sources"]["held"] > 0
 
 
 def test_unregistered_first_segment_aligned_to_next():

@@ -284,7 +284,7 @@ def _head_samples(h: HandTrack, s0: int, s1: int, cube_max_gap: float):
 def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
          cube_max_gap: float = 0.07, head_direct_gap: float = 0.07,
          head_interp_gap: float = 1.5, pose_interp_gap: float = 1.5,
-         bridge_max_gap: float = 2.0, min_cross: int = 5,
+         bridge_max_gap: float = 0.5, min_cross: int = 5,
          rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05) -> FusionResult:
     """Register every SLAM segment of every hand into one world and fill gaps.
 
@@ -294,7 +294,11 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
     head_direct_gap / head_interp_gap: max spacing of casquette-pose samples for
         `cube_direct` / `cube_head` filling.
     pose_interp_gap: max gap bridged by plain SE3 interpolation of the hand pose.
-    bridge_max_gap: max time between the head samples a bridge edge joins.
+    bridge_max_gap: max time between the head samples a bridge edge joins (head
+        assumed still), and max gap a `slam_aligned` segment is chained across
+        (hand assumed still). On real data (countdown 1) every gap actually
+        filled was < 0.5 s; beyond, an unseen motion is likely, so the segment
+        is left unregistered and its frames are `held` (tagged downstream).
     min_cross: min inlier instants for a cross edge.
     """
     names = list(hands)
