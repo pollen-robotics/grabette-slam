@@ -75,6 +75,10 @@ def test_fusion_tags():
     assert fusion_tags({"hands": {"left": {"sources": {"slam": 10}}}}) == []
     assert fusion_tags({"hands": {"left": {"sources": {"slam": 10, "slam_unanchored": 4}}}}
                        ) == ["left_pose_unanchored"]
+    drift = {"runs": [{"hands": ["left", "right"], "t0": 1.0, "t1": 2.0}]}
+    assert fusion_tags({"hands": {"left": {"sources": {"slam": 10}}}, "drift": drift}
+                       ) == ["pose_drift"]
+    assert fusion_tags({"hands": {}, "drift": {"pairs": [], "runs": []}}) == []
 
 
 def test_with_fused_tracking():

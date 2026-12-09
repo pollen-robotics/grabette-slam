@@ -13,7 +13,8 @@ Three sources, mirroring the check phases:
                                                  jumps, even when tracking is high)
   - ArUco fusion (casquette recordings, see fusion_tags)
                           → TAG_FUSION_FAILED, {hand}_pose_unregistered,
-                            {hand}_pose_held, {hand}_pose_unanchored
+                            {hand}_pose_held, {hand}_pose_unanchored,
+                            TAG_POSE_DRIFT
 
 Auto-derived only — there is no manual tagging path.
 """
@@ -26,6 +27,7 @@ TAG_FIXED_GRIPPER = "fixed_gripper"
 TAG_TRACKING_LOST = "tracking_lost"
 TAG_TRAJ_WITH_JUMPS = "traj_with_jumps"
 TAG_FUSION_FAILED = "aruco_fusion_failed"
+TAG_POSE_DRIFT = "pose_drift"
 
 # Tracked-frame percentage below which SLAM lost the camera over too much of the
 # episode (matches the "Low tracking" trajectory warning threshold).
@@ -104,6 +106,10 @@ def fusion_tags(report: dict | None) -> list[str]:
       - `{hand}_pose_unanchored`: a SLAM segment was chained across a gap longer
         than the fusion's bridge_max_gap: its motion is exact, its offset to the
         rest of the hand (and to the other hand) is not.
+    And per recording, `pose_drift`: the cubes show the two hands' fused poses
+    disagreeing for a sustained stretch (slam_fusion.detect_drift), typically a
+    SLAM drift the tracker did not report. The culprit hand is not known; the
+    frames are in the report's drift runs and in the fused CSV `drift` column.
     """
     if report is None:
         return [TAG_FUSION_FAILED]
@@ -116,6 +122,8 @@ def fusion_tags(report: dict | None) -> list[str]:
             tags.append(f"{hand}_pose_held")
         if src.get("slam_unanchored"):
             tags.append(f"{hand}_pose_unanchored")
+    if (report.get("drift") or {}).get("runs"):
+        tags.append(TAG_POSE_DRIFT)
     return tags
 
 

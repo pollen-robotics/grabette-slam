@@ -286,6 +286,7 @@ def test_fuse_recording_clocks_and_csv(tmp_path, monkeypatch):
     assert_close(res.hands["right"].T_ref_S, A @ hands["right"][1], trans_m=2e-3)
     df = pd.read_csv(tmp_path / "right" / FUSED_CSV)
     assert (df.source[80:110] == "cube_direct").all()
+    assert "drift" in df.columns and (df.drift == 0).all()
     assert df.is_lost[80:110].all()                  # raw flag kept
     rep = json.loads((tmp_path / "casquette" / REPORT_JSON).read_text())
     assert rep["hands"]["right"]["sources"]["cube_direct"] == 30
@@ -350,3 +351,65 @@ def test_reference_hand_never_tracked_falls_back_to_other_hand():
     res = fuse({"left": L, "right": R}, ref="left")
     assert res.ref == ("right", 0)
     assert (res.hands["right"].source == "slam").all()
+
+
+def _drift_after(T_W_S, i0, ramp, R_deg=12.0, t_m=0.15):
+    """SLAM poses that drift from frame i0 on (ramp frames to reach the full
+    offset, then constant), in the body frame, with is_lost untouched."""
+    out = T_W_S.copy()
+    for i in range(i0, len(out)):
+        a = min(1.0, (i - i0 + 1) / ramp)
+        D = se3(Rot.from_euler("y", a * R_deg, degrees=True).as_matrix(), [a * t_m, 0, 0])
+        out[i] = out[i] @ D
+    return out
+
+
+def test_drift_not_reported_by_slam_is_detected():
+    rng = np.random.default_rng(3)
+    L, _, _ = make_hand(rng, "L", n=300)
+    R, _, _ = make_hand(rng, "R", n=300)
+    L.T_W_S = _drift_after(L.T_W_S, 200, ramp=10)
+    res = fuse({"left": L, "right": R}, ref="left")
+    runs = res.drift["runs"]
+    assert len(runs) == 1
+    run = runs[0]
+    assert run["hands"] == ["left", "right"]
+    f0, f1 = run["frames"]["left"]
+    assert 200 <= f0 <= 205 and f1 >= 298          # from the ramp to the end
+    assert run["rot_max_deg"] == pytest.approx(12.0, abs=0.5)
+    assert run["trans_max_mm"] > 100
+    m = res.hands["left"].drift
+    assert m[f0:f1].all() and not m[:f0].any()
+    assert res.hands["right"].drift[205:290].all()   # culprit unknown: both flagged
+    assert (res.hands["left"].source == "slam").all()  # detection only
+    assert res.report()["drift"]["runs"]
+
+
+def test_no_drift_no_run():
+    rng = np.random.default_rng(4)
+    L, _, _ = make_hand(rng, "L")
+    R, _, _ = make_hand(rng, "R", lost=[(80, 110)])
+    res = fuse({"left": L, "right": R}, ref="left")
+    assert res.drift["runs"] == []
+    (p,) = res.drift["pairs"]
+    assert p["rot_med_deg"] < 0.1 and p["trans_med_mm"] < 1
+    assert not res.hands["left"].drift.any() and not res.hands["right"].drift.any()
+
+
+def test_short_spike_is_not_a_drift():
+    """A few bad frames (cube pose flip, fast motion) stay under min_duration."""
+    rng = np.random.default_rng(5)
+    L, _, _ = make_hand(rng, "L")
+    R, _, _ = make_hand(rng, "R")
+    L.T_W_S[100:105] = _drift_after(L.T_W_S, 100, ramp=1, R_deg=30)[100:105]
+    res = fuse({"left": L, "right": R}, ref="left")
+    assert res.drift["runs"] == []
+    assert res.drift["pairs"][0]["over_thresh_pct"] > 0
+
+
+def test_mono_has_no_drift_check():
+    rng = np.random.default_rng(6)
+    R, _, _ = make_hand(rng, "R")
+    res = fuse({"right": R})
+    assert res.drift == {"pairs": [], "runs": []}
+    assert not res.hands["right"].drift.any()

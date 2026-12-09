@@ -36,6 +36,12 @@ remains at the seams; seam sizes are reported as a quality signal):
     unregistered the hand has no link to the reference at all: raw SLAM poses,
                  left in that hand's own world (NOT the common frame)
 
+The fusion only acts where the SLAM reports a loss. A drift it does not report
+(is_lost = 0) passes through; `detect_drift` flags it afterwards from the
+hand-to-hand residual: the relative pose of the two fused hands against the one
+their cubes give at the same casquette instant (report "drift", per-frame
+`drift` mask, `pose_drift` tag downstream). Detection only, no correction.
+
 Pure numpy/scipy, no IO: `fuse()` takes arrays on a common clock. See
 `fuse_episode` / the CLI at the bottom for the recording-directory wrapper, and
 ARUCO_CUBE_MERGE_DESIGN.md for the frame conventions.
@@ -244,6 +250,7 @@ class FusedHand:
     T_ref_S: np.ndarray           # (N,4,4) pose in the reference world
     source: np.ndarray            # (N,) str, one of SOURCES
     segment: np.ndarray           # (N,) SLAM segment index (-1 on lost frames)
+    drift: np.ndarray | None = None   # (N,) bool, inside a detected drift run
 
 
 @dataclass
@@ -253,6 +260,7 @@ class FusionResult:
     registration: dict[tuple[str, int], dict]   # segment -> {via, edge summary}
     edges: list[Edge] = field(default_factory=list)
     seams: list[dict] = field(default_factory=list)  # per filled run, see _correct_seams
+    drift: dict = field(default_factory=dict)        # see detect_drift
 
     def report(self) -> dict:
         def counts(src):
@@ -265,6 +273,7 @@ class FusionResult:
                          sorted(self.registration.items())],
             "edges": [e.summary() for e in self.edges],
             "seams": self.seams,
+            "drift": self.drift,
         }
 
 
@@ -289,7 +298,8 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
          cube_max_gap: float = 0.07, head_direct_gap: float = 0.07,
          head_interp_gap: float = 1.5, pose_interp_gap: float = 1.5,
          bridge_max_gap: float = 0.5, min_cross: int = 5,
-         rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05) -> FusionResult:
+         rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05,
+         drift_kw: dict | None = None) -> FusionResult:
     """Register every SLAM segment of every hand into one world and fill gaps.
 
     ref: hand whose world is the output frame (default: first key). The root is
@@ -309,6 +319,7 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
         is still chained (its own motion is exact, better than a frozen pose)
         but labelled `slam_unanchored` (tagged downstream).
     min_cross: min inlier instants for a cross edge.
+    drift_kw: options of `detect_drift`, run on the fused poses.
     """
     names = list(hands)
     ref = ref or names[0]
@@ -460,8 +471,14 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
             src[:] = "unregistered"
         out[h] = FusedHand(t=hd.t, T_ref_S=T_out, source=src.astype(str), segment=seg_id)
 
+    usable = [h for h in names if not (out[h].source == "unregistered").all()]
+    drift, masks = detect_drift({h: hands[h] for h in usable},
+                                {h: out[h].T_ref_S for h in usable},
+                                cube_max_gap=cube_max_gap, **(drift_kw or {}))
+    for h in names:
+        out[h].drift = masks.get(h, np.zeros(len(out[h].t), bool))
     return FusionResult(ref=root, hands=out, registration=registration, edges=edges,
-                        seams=seams)
+                        seams=seams, drift=drift)
 
 
 def _pick_root(nodes, edges, ref):
@@ -562,6 +579,90 @@ def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float,
     return True
 
 
+# ------------------------------------------------------------- drift detection
+
+def detect_drift(hands: dict[str, HandTrack], poses: dict[str, np.ndarray], *,
+                 cube_max_gap: float = 0.07, pair_max_gap: float = 0.07,
+                 rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05,
+                 min_duration: float = 0.3, max_hole: float = 0.15
+                 ) -> tuple[dict, dict[str, np.ndarray]]:
+    """Flag a SLAM drift the tracker did not report, from the cubes.
+
+    poses: per hand, (N,4,4) poses of hands[h].t in ONE common world (the fused
+    output). For every pair of hands, on the first hand's frames where both
+    cubes are seen at the same casquette instant tau = t - cube_lag:
+
+        X_poses = inverse(T_W<-Sa(t)) @ T_W<-Sb(tau + lag_b)     (fused poses)
+        X_cubes = T_Sa<-cube_a @ inverse(T_C<-cube_a) @ T_C<-cube_b @ inverse(T_Sb<-cube_b)
+
+    and the residual pose_dist(X_poses, X_cubes), the hand-to-hand error. It is
+    ~2 deg / 15 mm on good data (noise of cubes, extrinsics, sync). A drift run
+    is a stretch of samples all above rot_thresh_deg OR trans_thresh_m (the
+    fusion's inlier thresholds), lasting at least min_duration, with no hole
+    over max_hole between samples. A short run (cube pose flip, fast motion
+    with sync error) is not reported.
+
+    The residual says THAT the pair is inconsistent, not WHICH hand drifted:
+    every hand of the pair gets the run in its mask.
+
+    Returns (report, masks): report {"pairs": [per-pair residual stats],
+    "runs": [...]}, masks {hand: (N,) bool}. Times are on the common clock
+    (casquette tau), frames are [start, stop) indices of each hand.
+    """
+    names = list(hands)
+    masks = {h: np.zeros(len(hands[h].t), bool) for h in names}
+    pairs, runs = [], []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            ha, hb = hands[a], hands[b]
+            tau = ha.t - ha.cube_lag
+            Ca, oka = sample_poses(ha.cube_t, ha.T_C_cube, tau, cube_max_gap)
+            Cb, okb = sample_poses(hb.cube_t, hb.T_C_cube, tau, cube_max_gap)
+            Pb, okp = sample_poses(hb.t, poses[b], tau + hb.cube_lag, pair_max_gap)
+            ok = oka & okb & okp
+            idx = np.flatnonzero(ok)
+            if len(idx) == 0:
+                continue
+            X_poses = inv(poses[a][idx]) @ Pb[idx]
+            X_cubes = (ha.T_S_cube @ inv(Ca[idx]) @ Cb[idx] @ inv(hb.T_S_cube))
+            r, t = pose_dist(X_poses, X_cubes)
+            bad = (r > rot_thresh_deg) | (t > trans_thresh_m)
+            pairs.append({
+                "hands": [a, b], "n": int(len(idx)),
+                "rot_med_deg": float(np.median(r)), "trans_med_mm": float(1000 * np.median(t)),
+                "rot_p90_deg": float(np.percentile(r, 90)),
+                "trans_p90_mm": float(1000 * np.percentile(t, 90)),
+                "over_thresh_pct": float(100 * bad.mean())})
+            # runs of consecutive bad samples, cut by a good sample or a hole
+            ts = tau[idx]
+            cut = np.concatenate([[True], np.diff(ts) > max_hole])
+            k = 0
+            while k < len(idx):
+                if not bad[k]:
+                    k += 1
+                    continue
+                s0, k = k, k + 1             # samples [s0, k)
+                while k < len(idx) and bad[k] and not cut[k]:
+                    k += 1
+                t0, t1 = float(ts[s0]), float(ts[k - 1])
+                if t1 - t0 < min_duration:
+                    continue
+                run = {"hands": [a, b], "t0": t0, "t1": t1, "n": k - s0,
+                       "rot_max_deg": float(r[s0:k].max()),
+                       "trans_max_mm": float(1000 * t[s0:k].max()),
+                       "rot_med_deg": float(np.median(r[s0:k])),
+                       "trans_med_mm": float(1000 * np.median(t[s0:k])),
+                       "frames": {}}
+                for h in (a, b):
+                    th = hands[h].t - hands[h].cube_lag
+                    f0 = int(np.searchsorted(th, t0, side="left"))
+                    f1 = int(np.searchsorted(th, t1, side="right"))
+                    masks[h][f0:f1] = True
+                    run["frames"][h] = [f0, f1]
+                runs.append(run)
+    return {"pairs": pairs, "runs": runs}, masks
+
+
 # ------------------------------------------------------------- recording wrapper
 
 def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
@@ -586,7 +687,8 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
     With `write`, each arm gets FUSED_CSV (the trajectory format + a `source`
     column; `is_lost` keeps the raw SLAM flag, which the dataset builder
     rewrites from `source`, see dataset.fused_is_lost) and the casquette dir
-    gets REPORT_JSON.
+    gets REPORT_JSON. FUSED_CSV also has a `drift` column (1 inside a run of
+    detect_drift: hand-to-hand residual over threshold with is_lost = 0).
     """
     import json
     from pathlib import Path
@@ -645,6 +747,7 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
             out[["x", "y", "z"]] = f.T_ref_S[:, :3, 3]
             out[["q_x", "q_y", "q_z", "q_w"]] = Rot.from_matrix(f.T_ref_S[:, :3, :3]).as_quat()
             out["source"] = f.source
+            out["drift"] = f.drift.astype(int)
             out.to_csv(Path(traj).parent / FUSED_CSV, index=False)
         (casq / REPORT_JSON).write_text(json.dumps(
             {**report, "arms": {k: str(v) for k, v in arms.items()}}, indent=1))
@@ -653,6 +756,12 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
             print(f"{side}: " + ", ".join(f"{k}={v}" for k, v in h["sources"].items() if v))
         for s in report["segments"]:
             print(f"  segment {s['segment']}: {s['via']}")
+        for p in report["drift"].get("pairs", []):
+            print(f"  hand-to-hand {'/'.join(p['hands'])}: median "
+                  f"{p['rot_med_deg']:.1f} deg / {p['trans_med_mm']:.0f} mm over {p['n']} frames")
+        for r in report["drift"].get("runs", []):
+            print(f"  DRIFT {'/'.join(r['hands'])} frames {r['frames']}: up to "
+                  f"{r['rot_max_deg']:.1f} deg / {r['trans_max_mm']:.0f} mm")
     return res
 
 
