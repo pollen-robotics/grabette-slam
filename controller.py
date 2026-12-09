@@ -303,6 +303,9 @@ def _run(source_repo, target_repo, task, run_sync, keep, oauth_token, to_branch,
         elif phase == "slam":
             f = 0.30 + 0.55 * (done / total if total else 1.0)
             lbl = f"SLAM {done}/{total}" if total else "SLAM"
+        elif phase == "fusion":
+            f = 0.85 + 0.03 * (done / total if total else 1.0)
+            lbl = f"ArUco fusion {done}/{total}" if total else "ArUco fusion"
         elif phase == "build":
             f, lbl = 0.88, "building dataset"
         elif phase == "push":
@@ -379,6 +382,7 @@ def _run(source_repo, target_repo, task, run_sync, keep, oauth_token, to_branch,
         items = [
             {"name": episode_label(ep), "verdict": rep.verdict,
              "n_tracked": rep.n_tracked, "tracking_pct": rep.tracking_pct,
+             "raw_tracking_pct": rep.raw_tracking_pct,
              "total_distance_m": rep.total_distance_m, "duration_s": rep.duration_s,
              "median_step_mm": rep.median_step_mm, "median_angle_deg": rep.median_angle_deg,
              "n_jumps": rep.n_jumps,

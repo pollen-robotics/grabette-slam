@@ -63,3 +63,27 @@ def test_episode_tags_combined_dedup_and_order(tmp_path):
     ]}))
     r = TrajectoryReport(name="x", n_tracked=1, tracking_pct=100.0)  # tracking_lost
     assert episode_tags(tmp_path, r) == [TAG_FIXED_GRIPPER, TAG_TRACKING_LOST]
+
+
+def test_fusion_tags():
+    from grabette_postprocess.checks.tags import TAG_FUSION_FAILED, fusion_tags
+    assert fusion_tags(None) == [TAG_FUSION_FAILED]
+    rep = {"hands": {
+        "right": {"sources": {"slam": 90, "unregistered": 10, "held": 0}},
+        "left": {"sources": {"slam": 95, "held": 5}}}}
+    assert fusion_tags(rep) == ["left_pose_held", "right_pose_unregistered"]
+    assert fusion_tags({"hands": {"left": {"sources": {"slam": 10}}}}) == []
+    assert fusion_tags({"hands": {"left": {"sources": {"slam": 10, "slam_unanchored": 4}}}}
+                       ) == ["left_pose_unanchored"]
+
+
+def test_with_fused_tracking():
+    from grabette_postprocess.checks.tags import (TAG_FIXED_GRIPPER, TAG_TRACKING_LOST,
+                                                  TAG_TRAJ_WITH_JUMPS, with_fused_tracking)
+    raw = [TAG_FIXED_GRIPPER, TAG_TRACKING_LOST, TAG_TRAJ_WITH_JUMPS]
+    # the casquette filled the gaps: 90 % tracked → no longer tracking_lost
+    assert with_fused_tracking(raw, [0] * 9 + [1]) == [TAG_FIXED_GRIPPER, TAG_TRAJ_WITH_JUMPS]
+    # still mostly lost after fusion: kept, in place
+    assert with_fused_tracking(raw, [1] * 9 + [0]) == raw
+    assert with_fused_tracking([TAG_FIXED_GRIPPER], [1] * 4) == [TAG_FIXED_GRIPPER,
+                                                                TAG_TRACKING_LOST]

@@ -19,13 +19,17 @@ only when every episode has them (see _optional_stream_policy).
 import json
 from pathlib import Path
 
-from grabette_postprocess.episode_files import depth_camera_model, resolve
+from grabette_postprocess.episode_files import (
+    depth_camera_model, load_capture_started,
+    load_video_timestamps, resolve,
+)
 
 import av
 import cv2
 import numpy as np
 
 from grabette_postprocess.convert import fit_device_to_host_s
+from grabette_postprocess.pose_sources import FUSED_CSV, SOURCES
 from grabette_postprocess.episode_manager import find_trajectory_csv
 from grabette_postprocess.trajectory import (
     load_trajectory_csv,
@@ -147,27 +151,6 @@ def _load_video_frames_indexed(video_path: Path, size: tuple[int, int],
             if i >= max_idx:
                 break
     return cache
-
-
-def _load_video_timestamps(episode_dir: Path, video_path: Path) -> np.ndarray:
-    """Return per-frame timestamps in seconds for the RPi video.
-
-    Uses frame_timestamps.json if present (ms, relative to recording start).
-    Falls back to uniform timestamps derived from the video's declared fps.
-    """
-    ft_path = episode_dir / "frame_timestamps.json"
-    if ft_path.is_file():
-        with open(ft_path) as f:
-            ts_ms = json.load(f)
-        if ts_ms:  # non-empty; empty [] falls through to the uniform fallback
-            return np.array(ts_ms, dtype=np.float64) / 1000.0
-
-    # Fallback: uniform timestamps
-    cap = cv2.VideoCapture(str(video_path))
-    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-    return np.arange(n_frames, dtype=np.float64) / video_fps
 
 
 def _load_dcam_timestamps(episode_dir: Path, side: str = "left") -> np.ndarray | None:
@@ -520,7 +503,7 @@ def build_dataset(
 
         # --- cam0: RPi video, nearest-by-timestamp frame selection ---
         video_path = ep_dir / "raw_video.mp4"
-        video_ts = _load_video_timestamps(ep_dir, video_path)
+        video_ts = load_video_timestamps(ep_dir, video_path)
         print(f"  RPi video: {len(video_ts)} frames, {video_ts[-1]:.2f}s")
         cam0_indices = _nearest_frame_indices(traj_ts, video_ts)
         cam0_cache = _load_video_frames_indexed(video_path, image_size,
@@ -596,30 +579,116 @@ def build_dataset(
         print(f"  Location: {root}")
 
 
-def _load_capture_started(ep_dir: Path) -> float | None:
-    """Wall-clock capture start (epoch seconds) from metadata.json's sync block.
-    Used to align the arms of a synchronized multi-device recording onto a common
-    clock. None when absent (a non-synchronized/solo recording) → treated as 0."""
-    p = Path(ep_dir) / "metadata.json"
-    if not p.is_file():
+def _pose_source_codes(df) -> np.ndarray | None:
+    """Per-frame POSE_SOURCES index of a trajectory: the fused CSV's `source`
+    column, or all POSE_SOURCE_RAW for a plain SLAM trajectory. None when the
+    column holds a label outside POSE_SOURCES (or is empty): the fused CSV is
+    then not trusted."""
+    if "source" not in df.columns:
+        return np.full(len(df), POSE_SOURCE_RAW, dtype=np.float32)
+    code = {s: i for i, s in enumerate(POSE_SOURCES)}
+    if not set(df["source"]) <= set(code):   # NaN (empty cell) included
         return None
-    try:
-        iso = (json.loads(p.read_text()).get("sync") or {}).get("capture_started_utc")
-        if not iso:
-            return None
-        from datetime import datetime
-        return datetime.fromisoformat(iso).timestamp()
-    except Exception:
+    return df["source"].map(code).to_numpy(np.float32)
+
+
+def _load_fused(traj_path: Path):
+    """(fused trajectory df, pose_source codes) from the FUSED_CSV next to
+    traj_path, or None when there is none or it is not trusted (unknown source
+    label: the arm then keeps its raw SLAM poses and is_lost)."""
+    fused_path = Path(traj_path).parent / FUSED_CSV
+    if not fused_path.is_file():
         return None
+    fdf = load_trajectory_csv(fused_path)
+    codes = _pose_source_codes(fdf)
+    if codes is None:
+        print(f"  Warning: {fused_path} has unknown pose sources — raw SLAM "
+              "poses kept for this arm")
+        return None
+    return fdf, codes
+
+
+def fused_lost_mask(ep_dir: Path) -> np.ndarray | None:
+    """The is_lost the dataset will hold for this arm when built fused
+    (fused_is_lost), or None when the arm has no trusted fused trajectory (it is
+    then built from its raw SLAM, raw is_lost). Used for the episode tags."""
+    traj_path = find_trajectory_csv(Path(ep_dir))
+    loaded = _load_fused(traj_path) if traj_path is not None else None
+    if loaded is None:
+        return None
+    df, _ = loaded
+    return fused_is_lost(df["source"], df["is_lost"], df["timestamp"])
+
+
+# is_lost of a fused trajectory: 0 where the pose is trustworthy, from its source.
+#   slam, cube_direct, cube_head  anchored in the common frame → 0. The cube
+#                       sources are the frames the casquette filled: this is
+#                       what keeps them from being masked at training time.
+#   slam_aligned, slam_unanchored  real SLAM motion (exact shape) chained to
+#                       the rest of the hand by assuming no motion across the
+#                       gap → 0, EXCEPT the junction frames (see below): the
+#                       unseen motion of the gap shows up there as a step.
+#   interp              motion invented by SE3 interpolation across a gap with
+#                       no observation → 1, unless the whole interpolated span
+#                       (between the two bracketing known poses) is at most
+#                       INTERP_TRUSTED_MAX_S AND both of those poses are
+#                       anchored: over <= 0.2 s the straight-line guess stays
+#                       close to the real motion → 0.
+#   held, unregistered  raw SLAM is_lost (held frames are lost frames holding a
+#                       stale pose; an unregistered hand is plain raw SLAM).
+# Junctions: going from one trusted frame to the next, a step between two
+# different "anchorings" (the common frame, or one given chained segment) carries
+# the unknown offset of the chained segment: the second frame of such a step is
+# marked lost. That is the first frame of each chained segment, and the first
+# trusted frame after it (back into the common frame or into another chained
+# segment), so relative actions never span the offset.
+INTERP_TRUSTED_MAX_S = 0.2
+_ANCHORED_SOURCES = ("slam", "cube_direct", "cube_head")
+_CHAINED_SOURCES = ("slam_aligned", "slam_unanchored")
+
+
+def _true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Maximal runs of True as [start, stop) index pairs."""
+    d = np.diff(np.concatenate([[0], np.asarray(mask, int), [0]]))
+    return list(zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()))
+
+
+def fused_is_lost(source, raw_lost, t) -> np.ndarray:
+    """Per-frame is_lost (bool) of a fused trajectory from its `source` labels,
+    the raw SLAM is_lost and the timestamps (s). Rules: see the comment above."""
+    src = np.asarray(source).astype(str)
+    raw = np.asarray(raw_lost).astype(bool)
+    t = np.asarray(t, dtype=np.float64)
+    n = len(src)
+    anchored = np.isin(src, _ANCHORED_SOURCES)
+    chained = np.isin(src, _CHAINED_SOURCES)
+    lost = raw & ~anchored & ~chained          # held / unregistered: raw flag
+    for a, b in _true_runs(src == "interp"):
+        short = (a > 0 and b < n and anchored[a - 1] and anchored[b]
+                 and t[b] - t[a - 1] <= INTERP_TRUSTED_MAX_S)
+        lost[a:b] = not short
+    # anchoring of each frame: -1 = common frame, else its chained segment's start
+    block = np.full(n, -1)
+    for a, b in _true_runs(chained):            # chained segments never touch:
+        block[a:b] = a                          # a lost frame separates them
+    trusted = np.flatnonzero(~lost)
+    for p, q in zip(trusted[:-1], trusted[1:]):
+        if block[p] != block[q]:
+            lost[q] = True
+    return lost
 
 
 def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
                       with_depth: bool = False, with_right: bool = False,
-                      with_imu: bool = False) -> dict:
+                      with_imu: bool = False, fused: bool = False) -> dict:
     """Load one arm's SLAM trajectory + 8D actions + is_lost + per-video
     timestamps (cam0 RPi fisheye, dcam depth-camera left, plus dcam_r,
     the depth map and the IMU when asked) for nearest-ts frame selection, plus
     its capture_started clock and depth-camera model.
+    fused: take the poses from the ArUco-fused trajectory (FUSED_CSV, written
+    next to the SLAM one by the fusion step) when it exists; "pose_source" then
+    holds its per-frame source codes, else POSE_SOURCE_RAW, and "is_lost" is
+    rewritten from those sources (fused_is_lost) instead of the raw SLAM flag.
     Raises if the trajectory or a requested stream is missing (a valid grabette
     arm always has left + depth — depth is the SLAM input)."""
     ep_dir = Path(ep_dir).absolute()
@@ -627,6 +696,13 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
     if traj_path is None:
         raise ValueError(f"no trajectory CSV in {ep_dir}")
     df = load_trajectory_csv(traj_path)
+    pose_source = _pose_source_codes(df)
+    is_lost = df["is_lost"].astype(np.float32).values
+    loaded = _load_fused(traj_path) if fused else None
+    if loaded is not None:
+        df, pose_source = loaded
+        is_lost = fused_is_lost(df["source"], df["is_lost"],
+                                df["timestamp"]).astype(np.float32)
     traj_ts = df["timestamp"].values.astype(np.float64)
     dcam = {}
     for side in (("left", "right") if with_right else ("left",)):
@@ -646,13 +722,14 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
         "dir": ep_dir,
         "traj_ts": traj_ts,
         "actions": _episode_actions(df, traj_ts, ep_dir),      # (N, 8)
-        "is_lost": df["is_lost"].astype(np.float32).values,     # (N,)
+        "is_lost": is_lost,                                     # (N,)
+        "pose_source": pose_source,                  # (N,)
         "cam0_path": ep_dir / "raw_video.mp4",
-        "cam0_ts": _load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
+        "cam0_ts": load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
         "dcam": dcam,                                           # {side: (path, ts)}
         "imu": imu,
         "depth_camera": depth_camera_model(ep_dir),
-        "started": _load_capture_started(ep_dir),
+        "started": load_capture_started(ep_dir),
     }
 
 
@@ -660,6 +737,14 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
 # no SLAM trajectory / gripper, so no action or is_lost. (The casquette watches
 # the scene; the eventual ArUco fusion consumes its RAW stream separately.)
 OBSERVER_ROLES = ("casquette",)
+
+# Per-frame origin of a pose, stored as `pose_source` (an index into this tuple)
+# when the dataset includes the casquette: the ArUco fusion's source labels (see
+# aruco_cube.slam_fusion), plus POSE_SOURCE_RAW (-1) for an arm whose recording
+# could not be fused (raw SLAM, own world). Append only: the codes are data.
+# With a fused trajectory, is_lost is derived from these sources (fused_is_lost).
+POSE_SOURCES = SOURCES
+POSE_SOURCE_RAW = -1.0
 
 
 def _load_observer_streams(ep_dir: Path, image_size: tuple[int, int]) -> dict:
@@ -670,8 +755,8 @@ def _load_observer_streams(ep_dir: Path, image_size: tuple[int, int]) -> dict:
     return {
         "dir": ep_dir,
         "cam_path": ep_dir / "raw_video.mp4",
-        "cam_ts": _load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
-        "started": _load_capture_started(ep_dir),
+        "cam_ts": load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
+        "started": load_capture_started(ep_dir),
     }
 
 
@@ -689,6 +774,7 @@ def build_dataset_multi(
     depth_size: tuple[int, int] = DEPTH_SIZE,
     with_right: bool | None = None,
     with_imu: bool | None = None,
+    fused: bool | None = None,
 ):
     """Build a LeRobot v3 dataset with a uniform, role-prefixed schema for ONE OR
     MORE arms (roles). Mono is just the single-role case of this: a lone left
@@ -703,6 +789,16 @@ def build_dataset_multi(
     enabled. with_right / with_imu: None = only when every arm of every recording
     has it, True = always (recordings lacking it are skipped), False = never.
     The episodes metadata gets a `{role}_depth_camera` column per role.
+
+    fused: None = when an observer (casquette) is among the roles. Then every
+    arm's poses come from its ArUco-fused trajectory (FUSED_CSV, all hands in the
+    reference hand's world) when the fusion step wrote one, a per-role
+    `pose_source` feature (POSE_SOURCES index, POSE_SOURCE_RAW = not fused) is
+    added, and the episodes metadata gets a `pose_frame` column: "fused" when
+    every arm is in the common frame, else "raw" (an arm not fused, or fused but
+    `unregistered`: still in its own SLAM world).
+    A fused arm's `is_lost` is rewritten from its pose sources (fused_is_lost):
+    frames the casquette filled are no longer lost.
 
     groups: {episode_id: {role: arm_episode_dir}} — one entry per synchronized
         recording. A group missing any of `roles` is skipped (can't pair it).
@@ -719,6 +815,8 @@ def build_dataset_multi(
 
     slam_roles = [r for r in roles if r not in OBSERVER_ROLES]
     obs_roles = [r for r in roles if r in OBSERVER_ROLES]
+    if fused is None:
+        fused = bool(obs_roles)
     if not slam_roles:
         raise RuntimeError(
             f"build_dataset_multi needs at least one SLAM arm; got only {obs_roles}")
@@ -760,6 +858,11 @@ def build_dataset_multi(
             "dtype": "float32", "shape": (len(IMU_NAMES) * len(slam_roles),),
             "names": [f"{r}_{n}" for r in slam_roles for n in IMU_NAMES],
         }
+    if fused:
+        features["pose_source"] = {
+            "dtype": "float32", "shape": (len(slam_roles),),
+            "names": [f"{r}_pose_source" for r in slam_roles],
+        }
 
     dataset = LeRobotDataset.create(
         repo_id=repo_id, fps=int(fps), features=features, root=root,
@@ -774,6 +877,8 @@ def build_dataset_multi(
     saved: list[str] = []
     camera_columns: dict[str, dict[str, str]] = {
         f"{r}_depth_camera": {} for r in slam_roles}
+    if fused:
+        camera_columns["pose_frame"] = {}
 
     def _timeline(a):
         """An arm's own time axis: SLAM trajectory ts, or observer video ts."""
@@ -783,14 +888,14 @@ def build_dataset_multi(
         group = groups[ep_id]
         missing = [r for r in roles if r not in group]
         if missing:
-            print(f"  Skipping {ep_id}: missing arm(s) {missing}")
+            print(f"  Skipping {ep_id}: missing stream(s) {missing}")
             continue
         print(f"\nProcessing {ep_id} ({'+'.join(roles)})...")
         try:
             arms = {
                 r: (_load_observer_streams(group[r], image_size) if r in OBSERVER_ROLES
                     else _load_arm_streams(group[r], image_size, with_depth,
-                                           with_right, with_imu))
+                                           with_right, with_imu, fused))
                 for r in roles
             }
         except ValueError as e:
@@ -860,7 +965,7 @@ def build_dataset_multi(
         wrote = 0
         for i in range(n_frames):
             frame: dict = {"task": task}
-            act_parts, lost_parts, imu_parts = [], [], []
+            act_parts, lost_parts, imu_parts, src_parts = [], [], [], []
             ok = True
             # Observer arms first (a single POV image each, no action/state), then
             # SLAM arms (cameras + 8D action + is_lost [+ IMU]) in slam_roles order.
@@ -881,6 +986,7 @@ def build_dataset_multi(
                 ti = traj_idxs[r][i]
                 act_parts.append(arms[r]["actions"][ti])
                 lost_parts.append(arms[r]["is_lost"][ti])
+                src_parts.append(arms[r]["pose_source"][ti])
                 if with_imu:
                     imu_parts.append(imu_rows[r][i])
             if not ok:
@@ -888,6 +994,8 @@ def build_dataset_multi(
                 break
             frame["action"] = np.concatenate(act_parts).astype(np.float32)
             frame["is_lost"] = np.array(lost_parts, dtype=np.float32)
+            if fused:
+                frame["pose_source"] = np.array(src_parts, dtype=np.float32)
             if with_imu:
                 frame["imu"] = np.concatenate(imu_parts).astype(np.float32)
             dataset.add_frame(frame)
@@ -900,6 +1008,12 @@ def build_dataset_multi(
         saved.append(ep_id)
         for r in slam_roles:
             camera_columns[f"{r}_depth_camera"][ep_id] = arms[r]["depth_camera"]
+        if fused:
+            # "unregistered" = fused, but left in that hand's own SLAM world
+            outside = (POSE_SOURCE_RAW, float(POSE_SOURCES.index("unregistered")))
+            all_fused = all(not np.isin(arms[r]["pose_source"], outside).any()
+                            for r in slam_roles)
+            camera_columns["pose_frame"][ep_id] = "fused" if all_fused else "raw"
         cams = ", ".join(f"{r}={arms[r]['depth_camera']}" for r in slam_roles)
         print(f"  Saved episode {ep_id}: {wrote} frames (depth camera: {cams})")
 

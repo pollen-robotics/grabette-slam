@@ -302,9 +302,16 @@ def episode_issues(it: dict) -> list[tuple[str, str]]:
     elif it["n_jumps"] > it["n_tracked"] * 0.1:
         out.append((f"{it['n_jumps']} jumps > 50 mm",
                     "Abrupt position jumps — unstable tracking."))
+    raw = it.get("raw_tracking_pct")  # set when judged on the ArUco-fused trajectory
     if it["tracking_pct"] < 75:
-        out.append((f"tracking {it['tracking_pct']:.0f}%",
-                    "SLAM lost the camera over part of the episode."))
+        if raw is None:
+            out.append((f"tracking {it['tracking_pct']:.0f}%",
+                        "SLAM lost the camera over part of the episode."))
+        else:
+            out.append((f"tracking {it['tracking_pct']:.0f}% with ArUco (SLAM alone {raw:.0f}%)",
+                        "Still lost after the casquette filled the SLAM gaps."))
+    # What the fusion itself found (failed, hand not registered, held poses…).
+    out += [(msg, "") for msg in it.get("messages", []) if msg.startswith("ArUco fusion")]
     if not out:
         for msg in it.get("messages", []):
             out.append((msg, ""))

@@ -302,3 +302,149 @@ def test_depth_camera_model_fallbacks(tmp_path):
     assert depth_camera_model(ep) == "oakd"
     _set_camera(ep, "gemini305")  # metadata wins
     assert depth_camera_model(ep) == "gemini305"
+
+
+# --- ArUco fusion: casquette observer + fused trajectories ---------------------------
+
+def _make_casquette(d):
+    d.mkdir(parents=True)
+    _write_video(d / "raw_video.mp4", N)
+    (d / "frame_timestamps.json").write_text(json.dumps(TS_MS))
+    return d
+
+
+def test_build_dataset_multi_fused_poses(tmp_path):
+    """With a casquette, actions come from the fused CSV when the fusion step
+    wrote one, `pose_source` carries its per-frame codes, and an arm without a
+    fused CSV is marked raw (-1) and makes the episode's pose_frame "raw"."""
+    from grabette_postprocess.pose_sources import FUSED_CSV
+    from grabette_postprocess.dataset import POSE_SOURCES, build_dataset_multi
+
+    groups = {}
+    for rec in ("rec0", "rec1", "rec2"):
+        g = {r: _add_depth(_make_episode(tmp_path / rec / r)) for r in ("left", "right")}
+        g["casquette"] = _make_casquette(tmp_path / rec / "casquette")
+        groups[rec] = g
+    # rec0: both arms fused (right shifted by 1 m, two cube-filled frames);
+    # rec1: fusion failed, no fused CSV.
+    for r in ("left", "right"):
+        df = pd.read_csv(groups["rec0"][r] / "camera_trajectory.csv")
+        df["source"] = "slam"
+        if r == "right":
+            df["y"] += 1.0
+            df.loc[1:2, "source"] = "cube_direct"
+        df.to_csv(groups["rec0"][r] / FUSED_CSV, index=False)
+    # rec2: fused, but the right hand has no cube link (own world)
+    for r in ("left", "right"):
+        df = pd.read_csv(groups["rec2"][r] / "camera_trajectory.csv")
+        df["source"] = "slam" if r == "left" else "unregistered"
+        df.to_csv(groups["rec2"][r] / FUSED_CSV, index=False)
+
+    root = tmp_path / "ds"
+    build_dataset_multi("test/grabette_fused", groups, ["left", "right", "casquette"],
+                        task="pick", fps=30, root=root, depth_size=(DEPTH_H, DEPTH_W))
+
+    from lerobot.datasets import LeRobotDataset
+    ds = LeRobotDataset("test/grabette_fused", root=root)
+    assert ds.meta.features["pose_source"]["names"] == ["left_pose_source",
+                                                        "right_pose_source"]
+    eps = [ds.meta.episodes[i] for i in range(3)]
+    assert [e["pose_frame"] for e in eps] == ["fused", "raw", "raw"]
+
+    cube = POSE_SOURCES.index("cube_direct")
+    rows = [ds[i] for i in range(len(ds))]
+    ep0 = [r for r in rows if int(r["episode_index"]) == 0]
+    ep1 = [r for r in rows if int(r["episode_index"]) == 1]
+    assert [float(r["pose_source"][1]) for r in ep0] == [0, cube, cube, 0]
+    assert all(float(r["pose_source"][0]) == 0 for r in ep0)
+    assert all(np.isclose(float(r["action"][9]), 1.0) for r in ep0)   # right y, fused
+    assert all((r["pose_source"] == -1).all() for r in ep1)
+    assert all(np.isclose(float(r["action"][9]), 0.0) for r in ep1)   # raw SLAM
+
+
+def test_fused_csv_with_unknown_source_falls_back_to_raw(tmp_path):
+    """A fused CSV whose `source` holds an unknown or empty label is not trusted:
+    the arm keeps its raw SLAM poses (pose_source -1) instead of the recording
+    being skipped or the whole build aborting."""
+    from grabette_postprocess.pose_sources import FUSED_CSV
+    from grabette_postprocess.dataset import _load_arm_streams
+
+    ep = _add_depth(_make_episode(tmp_path / "left"))
+    df = pd.read_csv(ep / "camera_trajectory.csv")
+    df["y"] += 1.0
+    df["source"] = "slam"
+    df.loc[1, "source"] = "from_the_future"
+    df.loc[2, "source"] = None
+    df.to_csv(ep / FUSED_CSV, index=False)
+
+    arm = _load_arm_streams(ep, (64, 64), fused=True)
+    assert (arm["pose_source"] == -1).all()
+    assert np.allclose(arm["actions"][:, 1], 0.0)        # raw y, not the fused +1 m
+
+
+def test_dataset_import_does_not_need_cv2_aruco():
+    """The builder only needs the fusion's names (pose_sources): importing it must
+    not load the aruco_cube package, whose import requires cv2.aruco (contrib).
+    Otherwise every build, casquette or not, breaks where cv2.aruco is missing."""
+    import subprocess
+    import sys
+    code = ("import sys, grabette_postprocess.dataset; "
+            "sys.exit('grabette_postprocess.aruco_cube' in sys.modules)")
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- is_lost of a fused trajectory (fused_is_lost) ---------------------------------
+
+def _fil(src, raw, dt=0.05):
+    from grabette_postprocess.dataset import fused_is_lost
+    return fused_is_lost(src, raw, np.arange(len(src)) * dt).astype(int).tolist()
+
+
+def test_fused_is_lost_cube_filled_frames_are_tracked():
+    assert _fil(["slam", "cube_direct", "cube_head", "slam"], [0, 1, 1, 0]) == [0, 0, 0, 0]
+
+
+def test_fused_is_lost_held_and_unregistered_keep_raw_flag():
+    assert _fil(["slam", "held", "slam"], [0, 1, 0]) == [0, 1, 0]
+    assert _fil(["unregistered"] * 3, [0, 1, 0]) == [0, 1, 0]
+
+
+def test_fused_is_lost_interp_trusted_only_short_and_anchored():
+    # span between the bracketing poses: 2 * dt
+    assert _fil(["slam", "interp", "slam"], [0, 1, 0], dt=0.1) == [0, 0, 0]    # 0.2 s
+    assert _fil(["slam", "interp", "slam"], [0, 1, 0], dt=0.15) == [0, 1, 0]   # 0.3 s
+    assert _fil(["slam", "interp", "interp", "slam"], [0, 1, 1, 0], dt=0.1
+                ) == [0, 1, 1, 0]                                              # 0.3 s
+    # short, but bracketed by a chained segment: the gap carries its offset
+    assert _fil(["slam_aligned", "interp", "slam"], [0, 1, 0]) == [0, 1, 1]
+
+
+def test_fused_is_lost_marks_both_junctions_of_a_chained_segment():
+    src = ["slam", "slam", "held", "slam_unanchored", "slam_unanchored", "held",
+           "slam", "slam"]
+    raw = [0, 0, 1, 0, 0, 1, 0, 0]
+    assert _fil(src, raw) == [0, 0, 1, 1, 0, 1, 1, 0]
+    # two chained segments in a row: each start is a junction
+    assert _fil(["slam_aligned", "held", "slam_aligned", "held", "slam"],
+                [0, 1, 0, 1, 0]) == [0, 1, 1, 1, 1]
+    # a chained segment opening the episode has no junction before it
+    assert _fil(["slam_aligned", "slam_aligned", "held", "slam"], [0, 0, 1, 0]
+                ) == [0, 0, 1, 1]
+
+
+def test_fused_arm_is_lost_rewritten(tmp_path):
+    """A fused arm's is_lost comes from its pose sources: cube-filled frames are
+    tracked even though the raw SLAM lost them."""
+    from grabette_postprocess.dataset import _load_arm_streams, fused_lost_mask
+    from grabette_postprocess.pose_sources import FUSED_CSV
+
+    ep = _add_depth(_make_episode(tmp_path / "left"))
+    df = pd.read_csv(ep / "camera_trajectory.csv")
+    df["is_lost"] = [0, 1, 1, 0]
+    df["source"] = ["slam", "cube_direct", "cube_head", "slam"]
+    df.to_csv(ep / FUSED_CSV, index=False)
+
+    assert _load_arm_streams(ep, (64, 64), fused=True)["is_lost"].tolist() == [0, 0, 0, 0]
+    assert fused_lost_mask(ep).tolist() == [False] * 4
+    (ep / FUSED_CSV).unlink()
+    assert fused_lost_mask(ep) is None
