@@ -48,6 +48,12 @@ def recording_tags(ep_dir: Path) -> list[str]:
     return [TAG_FIXED_GRIPPER] if static_gripper_joints(ep_dir) else []
 
 
+def is_tracking_lost(n_tracked: int, tracking_pct: float) -> bool:
+    """`tracking_lost` rule: < 2 tracked frames, or tracked on less than
+    TRACKING_LOST_PCT of the episode."""
+    return n_tracked < 2 or tracking_pct < TRACKING_LOST_PCT
+
+
 def trajectory_tags(report) -> list[str]:
     """Tags derivable from the SLAM trajectory report (post-SLAM), stable-ordered.
     None-safe.
@@ -62,7 +68,7 @@ def trajectory_tags(report) -> list[str]:
     if report is None:
         return []
     tags: list[str] = []
-    if report.n_tracked < 2 or report.tracking_pct < TRACKING_LOST_PCT:
+    if is_tracking_lost(report.n_tracked, report.tracking_pct):
         tags.append(TAG_TRACKING_LOST)
     jumpy = report.n_jumps > report.n_tracked * JUMP_FRACTION
     zigzag = (report.n_jumps > ZIGZAG_MIN_JUMPS
@@ -111,3 +117,18 @@ def fusion_tags(report: dict | None) -> list[str]:
         if src.get("slam_unanchored"):
             tags.append(f"{hand}_pose_unanchored")
     return tags
+
+
+def with_fused_tracking(tags: list[str], is_lost) -> list[str]:
+    """Re-decide `tracking_lost` for an arm built from its ArUco-fused trajectory:
+    on the dataset's is_lost (dataset.fused_is_lost, where the frames the
+    casquette filled count as tracked) instead of the raw SLAM report. The other
+    tags are kept, in order; tracking_lost keeps its place (before
+    traj_with_jumps)."""
+    out = [t for t in tags if t != TAG_TRACKING_LOST]
+    n = len(is_lost)
+    n_tracked = n - sum(bool(x) for x in is_lost)
+    if is_tracking_lost(n_tracked, 100.0 * n_tracked / n if n else 0.0):
+        i = out.index(TAG_TRAJ_WITH_JUMPS) if TAG_TRAJ_WITH_JUMPS in out else len(out)
+        out.insert(i, TAG_TRACKING_LOST)
+    return out

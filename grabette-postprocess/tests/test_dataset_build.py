@@ -391,3 +391,60 @@ def test_dataset_import_does_not_need_cv2_aruco():
     code = ("import sys, grabette_postprocess.dataset; "
             "sys.exit('grabette_postprocess.aruco_cube' in sys.modules)")
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+# --- is_lost of a fused trajectory (fused_is_lost) ---------------------------------
+
+def _fil(src, raw, dt=0.05):
+    from grabette_postprocess.dataset import fused_is_lost
+    return fused_is_lost(src, raw, np.arange(len(src)) * dt).astype(int).tolist()
+
+
+def test_fused_is_lost_cube_filled_frames_are_tracked():
+    assert _fil(["slam", "cube_direct", "cube_head", "slam"], [0, 1, 1, 0]) == [0, 0, 0, 0]
+
+
+def test_fused_is_lost_held_and_unregistered_keep_raw_flag():
+    assert _fil(["slam", "held", "slam"], [0, 1, 0]) == [0, 1, 0]
+    assert _fil(["unregistered"] * 3, [0, 1, 0]) == [0, 1, 0]
+
+
+def test_fused_is_lost_interp_trusted_only_short_and_anchored():
+    # span between the bracketing poses: 2 * dt
+    assert _fil(["slam", "interp", "slam"], [0, 1, 0], dt=0.1) == [0, 0, 0]    # 0.2 s
+    assert _fil(["slam", "interp", "slam"], [0, 1, 0], dt=0.15) == [0, 1, 0]   # 0.3 s
+    assert _fil(["slam", "interp", "interp", "slam"], [0, 1, 1, 0], dt=0.1
+                ) == [0, 1, 1, 0]                                              # 0.3 s
+    # short, but bracketed by a chained segment: the gap carries its offset
+    assert _fil(["slam_aligned", "interp", "slam"], [0, 1, 0]) == [0, 1, 1]
+
+
+def test_fused_is_lost_marks_both_junctions_of_a_chained_segment():
+    src = ["slam", "slam", "held", "slam_unanchored", "slam_unanchored", "held",
+           "slam", "slam"]
+    raw = [0, 0, 1, 0, 0, 1, 0, 0]
+    assert _fil(src, raw) == [0, 0, 1, 1, 0, 1, 1, 0]
+    # two chained segments in a row: each start is a junction
+    assert _fil(["slam_aligned", "held", "slam_aligned", "held", "slam"],
+                [0, 1, 0, 1, 0]) == [0, 1, 1, 1, 1]
+    # a chained segment opening the episode has no junction before it
+    assert _fil(["slam_aligned", "slam_aligned", "held", "slam"], [0, 0, 1, 0]
+                ) == [0, 0, 1, 1]
+
+
+def test_fused_arm_is_lost_rewritten(tmp_path):
+    """A fused arm's is_lost comes from its pose sources: cube-filled frames are
+    tracked even though the raw SLAM lost them."""
+    from grabette_postprocess.dataset import _load_arm_streams, fused_lost_mask
+    from grabette_postprocess.pose_sources import FUSED_CSV
+
+    ep = _add_depth(_make_episode(tmp_path / "left"))
+    df = pd.read_csv(ep / "camera_trajectory.csv")
+    df["is_lost"] = [0, 1, 1, 0]
+    df["source"] = ["slam", "cube_direct", "cube_head", "slam"]
+    df.to_csv(ep / FUSED_CSV, index=False)
+
+    assert _load_arm_streams(ep, (64, 64), fused=True)["is_lost"].tolist() == [0, 0, 0, 0]
+    assert fused_lost_mask(ep).tolist() == [False] * 4
+    (ep / FUSED_CSV).unlink()
+    assert fused_lost_mask(ep) is None

@@ -363,8 +363,10 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     Returns the list of built recordings (recording ids in the role layout,
     episode dirs in the flat one); callers use its length as the episode count.
     """
-    from grabette_postprocess.checks.tags import episode_tags, fusion_tags
-    from grabette_postprocess.dataset import build_dataset, build_dataset_multi
+    from grabette_postprocess.checks.tags import (episode_tags, fusion_tags,
+                                                  with_fused_tracking)
+    from grabette_postprocess.dataset import (build_dataset, build_dataset_multi,
+                                              fused_lost_mask)
 
     content_kwargs(keep)  # validate before any work
     roles = sorted(roles) if roles else detect_roles(episodes)
@@ -417,9 +419,18 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     # Tags keyed by recording id, prefixed by role so filtering stays attributable
     # per arm (e.g. left_tracking_lost). Observer arms (casquette) have no SLAM
     # report; their contribution is the fusion outcome (already hand-prefixed).
+    # A fused arm (casquette recording, fused CSV written) is built with the
+    # is_lost rewritten from its pose sources (dataset.fused_is_lost), so its
+    # tracking_lost tag is re-decided on that same is_lost: gaps the casquette
+    # filled no longer count as lost.
+    def _arm_tags(ep_id, ep_dir):
+        tags = episode_tags(ep_dir, report_by_ep.get(ep_dir))
+        mask = fused_lost_mask(ep_dir) if ep_id in fusion else None
+        return tags if mask is None else with_fused_tracking(tags, mask)
+
     tags_by_recording = {
         ep_id: [f"{role}_{t}" for role in sorted(group) if role not in ("casquette",)
-                for t in episode_tags(group[role], report_by_ep.get(group[role]))]
+                for t in _arm_tags(ep_id, group[role])]
                + (fusion_tags(fusion[ep_id]) if ep_id in fusion else [])
         for ep_id, group in groups.items()
     }

@@ -592,6 +592,92 @@ def _pose_source_codes(df) -> np.ndarray | None:
     return df["source"].map(code).to_numpy(np.float32)
 
 
+def _load_fused(traj_path: Path):
+    """(fused trajectory df, pose_source codes) from the FUSED_CSV next to
+    traj_path, or None when there is none or it is not trusted (unknown source
+    label: the arm then keeps its raw SLAM poses and is_lost)."""
+    fused_path = Path(traj_path).parent / FUSED_CSV
+    if not fused_path.is_file():
+        return None
+    fdf = load_trajectory_csv(fused_path)
+    codes = _pose_source_codes(fdf)
+    if codes is None:
+        print(f"  Warning: {fused_path} has unknown pose sources — raw SLAM "
+              "poses kept for this arm")
+        return None
+    return fdf, codes
+
+
+def fused_lost_mask(ep_dir: Path) -> np.ndarray | None:
+    """The is_lost the dataset will hold for this arm when built fused
+    (fused_is_lost), or None when the arm has no trusted fused trajectory (it is
+    then built from its raw SLAM, raw is_lost). Used for the episode tags."""
+    traj_path = find_trajectory_csv(Path(ep_dir))
+    loaded = _load_fused(traj_path) if traj_path is not None else None
+    if loaded is None:
+        return None
+    df, _ = loaded
+    return fused_is_lost(df["source"], df["is_lost"], df["timestamp"])
+
+
+# is_lost of a fused trajectory: 0 where the pose is trustworthy, from its source.
+#   slam, cube_direct, cube_head  anchored in the common frame → 0. The cube
+#                       sources are the frames the casquette filled: this is
+#                       what keeps them from being masked at training time.
+#   slam_aligned, slam_unanchored  real SLAM motion (exact shape) chained to
+#                       the rest of the hand by assuming no motion across the
+#                       gap → 0, EXCEPT the junction frames (see below): the
+#                       unseen motion of the gap shows up there as a step.
+#   interp              motion invented by SE3 interpolation across a gap with
+#                       no observation → 1, unless the whole interpolated span
+#                       (between the two bracketing known poses) is at most
+#                       INTERP_TRUSTED_MAX_S AND both of those poses are
+#                       anchored: over <= 0.2 s the straight-line guess stays
+#                       close to the real motion → 0.
+#   held, unregistered  raw SLAM is_lost (held frames are lost frames holding a
+#                       stale pose; an unregistered hand is plain raw SLAM).
+# Junctions: going from one trusted frame to the next, a step between two
+# different "anchorings" (the common frame, or one given chained segment) carries
+# the unknown offset of the chained segment: the second frame of such a step is
+# marked lost. That is the first frame of each chained segment, and the first
+# trusted frame after it (back into the common frame or into another chained
+# segment), so relative actions never span the offset.
+INTERP_TRUSTED_MAX_S = 0.2
+_ANCHORED_SOURCES = ("slam", "cube_direct", "cube_head")
+_CHAINED_SOURCES = ("slam_aligned", "slam_unanchored")
+
+
+def _true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Maximal runs of True as [start, stop) index pairs."""
+    d = np.diff(np.concatenate([[0], np.asarray(mask, int), [0]]))
+    return list(zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()))
+
+
+def fused_is_lost(source, raw_lost, t) -> np.ndarray:
+    """Per-frame is_lost (bool) of a fused trajectory from its `source` labels,
+    the raw SLAM is_lost and the timestamps (s). Rules: see the comment above."""
+    src = np.asarray(source).astype(str)
+    raw = np.asarray(raw_lost).astype(bool)
+    t = np.asarray(t, dtype=np.float64)
+    n = len(src)
+    anchored = np.isin(src, _ANCHORED_SOURCES)
+    chained = np.isin(src, _CHAINED_SOURCES)
+    lost = raw & ~anchored & ~chained          # held / unregistered: raw flag
+    for a, b in _true_runs(src == "interp"):
+        short = (a > 0 and b < n and anchored[a - 1] and anchored[b]
+                 and t[b] - t[a - 1] <= INTERP_TRUSTED_MAX_S)
+        lost[a:b] = not short
+    # anchoring of each frame: -1 = common frame, else its chained segment's start
+    block = np.full(n, -1)
+    for a, b in _true_runs(chained):            # chained segments never touch:
+        block[a:b] = a                          # a lost frame separates them
+    trusted = np.flatnonzero(~lost)
+    for p, q in zip(trusted[:-1], trusted[1:]):
+        if block[p] != block[q]:
+            lost[q] = True
+    return lost
+
+
 def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
                       with_depth: bool = False, with_right: bool = False,
                       with_imu: bool = False, fused: bool = False) -> dict:
@@ -601,7 +687,8 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
     its capture_started clock and depth-camera model.
     fused: take the poses from the ArUco-fused trajectory (FUSED_CSV, written
     next to the SLAM one by the fusion step) when it exists; "pose_source" then
-    holds its per-frame source codes, else POSE_SOURCE_RAW.
+    holds its per-frame source codes, else POSE_SOURCE_RAW, and "is_lost" is
+    rewritten from those sources (fused_is_lost) instead of the raw SLAM flag.
     Raises if the trajectory or a requested stream is missing (a valid grabette
     arm always has left + depth — depth is the SLAM input)."""
     ep_dir = Path(ep_dir).absolute()
@@ -610,15 +697,12 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
         raise ValueError(f"no trajectory CSV in {ep_dir}")
     df = load_trajectory_csv(traj_path)
     pose_source = _pose_source_codes(df)
-    fused_path = traj_path.parent / FUSED_CSV
-    if fused and fused_path.is_file():
-        fdf = load_trajectory_csv(fused_path)
-        codes = _pose_source_codes(fdf)
-        if codes is None:
-            print(f"  Warning: {fused_path} has unknown pose sources — raw SLAM "
-                  "poses kept for this arm")
-        else:
-            df, pose_source = fdf, codes
+    is_lost = df["is_lost"].astype(np.float32).values
+    loaded = _load_fused(traj_path) if fused else None
+    if loaded is not None:
+        df, pose_source = loaded
+        is_lost = fused_is_lost(df["source"], df["is_lost"],
+                                df["timestamp"]).astype(np.float32)
     traj_ts = df["timestamp"].values.astype(np.float64)
     dcam = {}
     for side in (("left", "right") if with_right else ("left",)):
@@ -638,7 +722,7 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
         "dir": ep_dir,
         "traj_ts": traj_ts,
         "actions": _episode_actions(df, traj_ts, ep_dir),      # (N, 8)
-        "is_lost": df["is_lost"].astype(np.float32).values,     # (N,)
+        "is_lost": is_lost,                                     # (N,)
         "pose_source": pose_source,                  # (N,)
         "cam0_path": ep_dir / "raw_video.mp4",
         "cam0_ts": load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
@@ -658,6 +742,7 @@ OBSERVER_ROLES = ("casquette",)
 # when the dataset includes the casquette: the ArUco fusion's source labels (see
 # aruco_cube.slam_fusion), plus POSE_SOURCE_RAW (-1) for an arm whose recording
 # could not be fused (raw SLAM, own world). Append only: the codes are data.
+# With a fused trajectory, is_lost is derived from these sources (fused_is_lost).
 POSE_SOURCES = SOURCES
 POSE_SOURCE_RAW = -1.0
 
@@ -712,6 +797,8 @@ def build_dataset_multi(
     added, and the episodes metadata gets a `pose_frame` column: "fused" when
     every arm is in the common frame, else "raw" (an arm not fused, or fused but
     `unregistered`: still in its own SLAM world).
+    A fused arm's `is_lost` is rewritten from its pose sources (fused_is_lost):
+    frames the casquette filled are no longer lost.
 
     groups: {episode_id: {role: arm_episode_dir}} — one entry per synchronized
         recording. A group missing any of `roles` is skipped (can't pair it).

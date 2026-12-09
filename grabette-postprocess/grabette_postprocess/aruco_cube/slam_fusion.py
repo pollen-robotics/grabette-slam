@@ -579,8 +579,9 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
     helpers in episode_files). Cube detections on decoded frames past the
     timestamp list (an mp4 can decode one more frame) are dropped.
     With `write`, each arm gets FUSED_CSV (the trajectory format + a `source`
-    column; `is_lost` keeps the raw SLAM flag) and the casquette dir gets
-    REPORT_JSON.
+    column; `is_lost` keeps the raw SLAM flag, which the dataset builder
+    rewrites from `source`, see dataset.fused_is_lost) and the casquette dir
+    gets REPORT_JSON.
     """
     import json
     from pathlib import Path
