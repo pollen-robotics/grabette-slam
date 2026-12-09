@@ -232,17 +232,16 @@ def test_fuse_recording_clocks_and_csv(tmp_path, monkeypatch):
 
     import pandas as pd
 
-    from grabette_postprocess.aruco_cube import cube_track_offline, default_urdf_path
+    from grabette_postprocess.aruco_cube import cube_track_offline, default_cube_extrinsic
     from grabette_postprocess.aruco_cube.slam_fusion import (
         FUSED_CSV, REPORT_JSON, fuse_recording)
-    from grabette_postprocess.aruco_cube.urdf_frames import frame_from_urdf
 
     rng = np.random.default_rng(11)
     starts = {"left": 100.0, "right": 100.3, "casquette": 99.9}   # epoch seconds
     hands = {}
     for side, s in (("left", "L"), ("right", "R")):
         h, true, w = make_hand(rng, s, lost=[(80, 110)] if s == "R" else ())
-        T_S_cube = frame_from_urdf(str(default_urdf_path(side)), "dcam_left", "aruco")
+        T_S_cube = default_cube_extrinsic(side)
         # re-derive the cube track with the packaged extrinsic
         tau = np.arange(0.0, h.t[-1] + 0.1, 1 / 50.0)
         h.T_C_cube = inv(head_pose(tau)) @ hand_pose(tau, s) @ T_S_cube

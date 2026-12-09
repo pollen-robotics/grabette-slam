@@ -203,9 +203,11 @@ def robust_se3_mean(Ts: np.ndarray, rot_thresh_deg: float = 8.0,
 class HandTrack:
     """One grabette, every time on the common clock (seconds).
 
-    t, T_W_S, lost: the SLAM trajectory (S = dcam_left optical frame; lost frames
+    t, T_W_S, lost: the SLAM trajectory (S = the depth camera's left eye, URDF
+        frame `<s>_dcam_left`, stream dcam_left.mp4; lost frames
         hold a stale pose and are ignored).
-    T_S_cube: fixed extrinsic, `frame_from_urdf(urdf, "dcam_left", "aruco")`.
+    T_S_cube: fixed extrinsic T_dcam_left<-aruco from the hand's URDF
+        (`aruco_cube.default_cube_extrinsic(side)` for the vendored ones).
     cube_t, T_C_cube: casquette cube track for THIS hand's cube (sorted times).
     cube_lag: the cube is sampled at t - cube_lag for a grabette frame stamped t
         (~0.04 s measured: dcam frames are stamped at USB reception).
@@ -573,7 +575,10 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
         One arm is fine (mono: gaps bridged with the Tier 0 head assumption).
     casquette_dir: raw_video.mp4 + frame_timestamps.json + metadata.json.
     calibs / urdfs: per-arm cube calibration and URDF (default: packaged; the
-        left cube is block 0, the right block 1).
+        left cube is block 0, the right block 1). A URDF given here must use
+        the side-prefixed model names of grabette_names, like the vendored ones
+        (frames `<s>_dcam_left` / `<s>_aruco`, s = l / r): arms are 'left' /
+        'right'.
     Every clock is put on the first arm's via capture_started_utc, and the
     casquette frame times are read, exactly as in build_dataset_multi (shared
     helpers in episode_files). Cube detections on decoded frames past the
@@ -586,6 +591,7 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
     import json
     from pathlib import Path
 
+    from .. import grabette_names as model_names
     from . import default_calib_path, default_intrinsics_path, default_urdf_path
     from .cube_track_offline import track_cube
     from .urdf_frames import frame_from_urdf
@@ -603,11 +609,9 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
 
     hands, dfs = {}, {}
     for side in names:
-        block = {"left": 0, "right": 1}.get(side)
-        calib = (calibs or {}).get(side) or (default_calib_path(block) if block is not None else None)
-        urdf = (urdfs or {}).get(side) or (default_urdf_path(side) if block is not None else None)
-        if calib is None or urdf is None:
-            raise ValueError(f"arm {side!r}: pass calibs[{side!r}] and urdfs[{side!r}]")
+        s = model_names.side_of(side)   # URDF frame prefix; raises unless left / right
+        calib = (calibs or {}).get(side) or default_calib_path({"left": 0, "right": 1}[side])
+        urdf = (urdfs or {}).get(side) or default_urdf_path(side)
         traj = find_trajectory_csv(Path(arms[side]))
         if traj is None:
             raise FileNotFoundError(f"no SLAM trajectory CSV in {arms[side]}")
@@ -627,7 +631,8 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
             T_W_S=mats_from_xyzquat(df[["x", "y", "z"]].to_numpy(float),
                                     df[["q_x", "q_y", "q_z", "q_w"]].to_numpy(float)),
             lost=df["is_lost"].astype(bool).to_numpy(),
-            T_S_cube=frame_from_urdf(str(urdf), "dcam_left", "aruco"),
+            T_S_cube=frame_from_urdf(str(urdf), model_names.frame(s, "dcam_left"),
+                                     model_names.frame(s, "aruco")),
             cube_t=cas_ts[fr], T_C_cube=T_C_cube, cube_lag=cube_lag)
 
     res = fuse(hands, ref=ref, **fuse_kw)
