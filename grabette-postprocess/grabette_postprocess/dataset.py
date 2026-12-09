@@ -19,7 +19,10 @@ only when every episode has them (see _optional_stream_policy).
 import json
 from pathlib import Path
 
-from grabette_postprocess.episode_files import depth_camera_model, resolve
+from grabette_postprocess.episode_files import (
+    depth_camera_model, load_capture_started,
+    load_video_timestamps, resolve,
+)
 
 import av
 import cv2
@@ -150,25 +153,6 @@ def _load_video_frames_indexed(video_path: Path, size: tuple[int, int],
     return cache
 
 
-def _load_video_timestamps(episode_dir: Path, video_path: Path) -> np.ndarray:
-    """Return per-frame timestamps in seconds for the RPi video.
-
-    Uses frame_timestamps.json if present (ms, relative to recording start).
-    Falls back to uniform timestamps derived from the video's declared fps.
-    """
-    ft_path = episode_dir / "frame_timestamps.json"
-    if ft_path.is_file():
-        with open(ft_path) as f:
-            ts_ms = json.load(f)
-        if ts_ms:  # non-empty; empty [] falls through to the uniform fallback
-            return np.array(ts_ms, dtype=np.float64) / 1000.0
-
-    # Fallback: uniform timestamps
-    cap = cv2.VideoCapture(str(video_path))
-    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-    return np.arange(n_frames, dtype=np.float64) / video_fps
 
 
 def _load_dcam_timestamps(episode_dir: Path, side: str = "left") -> np.ndarray | None:
@@ -521,7 +505,7 @@ def build_dataset(
 
         # --- cam0: RPi video, nearest-by-timestamp frame selection ---
         video_path = ep_dir / "raw_video.mp4"
-        video_ts = _load_video_timestamps(ep_dir, video_path)
+        video_ts = load_video_timestamps(ep_dir, video_path)
         print(f"  RPi video: {len(video_ts)} frames, {video_ts[-1]:.2f}s")
         cam0_indices = _nearest_frame_indices(traj_ts, video_ts)
         cam0_cache = _load_video_frames_indexed(video_path, image_size,
@@ -597,32 +581,18 @@ def build_dataset(
         print(f"  Location: {root}")
 
 
-def _load_capture_started(ep_dir: Path) -> float | None:
-    """Wall-clock capture start (epoch seconds) from metadata.json's sync block.
-    Used to align the arms of a synchronized multi-device recording onto a common
-    clock. None when absent (a non-synchronized/solo recording) → treated as 0."""
-    p = Path(ep_dir) / "metadata.json"
-    if not p.is_file():
-        return None
-    try:
-        iso = (json.loads(p.read_text()).get("sync") or {}).get("capture_started_utc")
-        if not iso:
-            return None
-        from datetime import datetime
-        return datetime.fromisoformat(iso).timestamp()
-    except Exception:
-        return None
 
 
-def _pose_source_codes(df) -> np.ndarray:
+def _pose_source_codes(df) -> np.ndarray | None:
     """Per-frame POSE_SOURCES index of a trajectory: the fused CSV's `source`
-    column, or all POSE_SOURCE_RAW for a plain SLAM trajectory."""
+    column, or all POSE_SOURCE_RAW for a plain SLAM trajectory. None when the
+    column holds a label outside POSE_SOURCES (or is empty): the fused CSV is
+    then not trusted."""
     if "source" not in df.columns:
         return np.full(len(df), POSE_SOURCE_RAW, dtype=np.float32)
     code = {s: i for i, s in enumerate(POSE_SOURCES)}
-    unknown = set(df["source"]) - set(code)
-    if unknown:
-        raise ValueError(f"unknown pose source(s) {sorted(unknown)}")
+    if not set(df["source"]) <= set(code):   # NaN (empty cell) included
+        return None
     return df["source"].map(code).to_numpy(np.float32)
 
 
@@ -642,9 +612,17 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
     traj_path = find_trajectory_csv(ep_dir)
     if traj_path is None:
         raise ValueError(f"no trajectory CSV in {ep_dir}")
-    if fused and (traj_path.parent / FUSED_CSV).is_file():
-        traj_path = traj_path.parent / FUSED_CSV
     df = load_trajectory_csv(traj_path)
+    pose_source = _pose_source_codes(df)
+    fused_path = traj_path.parent / FUSED_CSV
+    if fused and fused_path.is_file():
+        fdf = load_trajectory_csv(fused_path)
+        codes = _pose_source_codes(fdf)
+        if codes is None:
+            print(f"  Warning: {fused_path} has unknown pose sources — raw SLAM "
+                  "poses kept for this arm")
+        else:
+            df, pose_source = fdf, codes
     traj_ts = df["timestamp"].values.astype(np.float64)
     dcam = {}
     for side in (("left", "right") if with_right else ("left",)):
@@ -665,13 +643,13 @@ def _load_arm_streams(ep_dir: Path, image_size: tuple[int, int],
         "traj_ts": traj_ts,
         "actions": _episode_actions(df, traj_ts, ep_dir),      # (N, 8)
         "is_lost": df["is_lost"].astype(np.float32).values,     # (N,)
-        "pose_source": _pose_source_codes(df),                  # (N,)
+        "pose_source": pose_source,                  # (N,)
         "cam0_path": ep_dir / "raw_video.mp4",
-        "cam0_ts": _load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
+        "cam0_ts": load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
         "dcam": dcam,                                           # {side: (path, ts)}
         "imu": imu,
         "depth_camera": depth_camera_model(ep_dir),
-        "started": _load_capture_started(ep_dir),
+        "started": load_capture_started(ep_dir),
     }
 
 
@@ -696,8 +674,8 @@ def _load_observer_streams(ep_dir: Path, image_size: tuple[int, int]) -> dict:
     return {
         "dir": ep_dir,
         "cam_path": ep_dir / "raw_video.mp4",
-        "cam_ts": _load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
-        "started": _load_capture_started(ep_dir),
+        "cam_ts": load_video_timestamps(ep_dir, ep_dir / "raw_video.mp4"),
+        "started": load_capture_started(ep_dir),
     }
 
 

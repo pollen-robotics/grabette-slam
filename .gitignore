@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Gradio local state (uploads, flagged data, certificates)
+.gradio/
+
+# Local secrets: tokens belong in the environment / Space secrets, never in git
+.env
+.env.*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

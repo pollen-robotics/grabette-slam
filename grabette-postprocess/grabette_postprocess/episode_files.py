@@ -145,3 +145,55 @@ def is_legacy_episode(ep_dir: Path) -> bool:
     """
     ep_dir = Path(ep_dir)
     return not (ep_dir / "dcam_left.mp4").exists() and (ep_dir / "oakd_left.mp4").exists()
+
+
+# ---------------------------------------------------------------- clocks
+# Shared by the dataset builder and the ArUco fusion so both put the streams of a
+# synchronized multi-device recording on the same clock.
+
+def load_capture_started(ep_dir: Path) -> float | None:
+    """Wall-clock capture start (epoch seconds) from metadata.json's sync block.
+    Used to align the arms of a synchronized multi-device recording onto a common
+    clock. None when absent (a non-synchronized/solo recording) → treated as 0."""
+    p = Path(ep_dir) / "metadata.json"
+    if not p.is_file():
+        return None
+    try:
+        iso = (json.loads(p.read_text()).get("sync") or {}).get("capture_started_utc")
+        if not iso:
+            return None
+        from datetime import datetime
+        return datetime.fromisoformat(iso).timestamp()
+    except Exception:
+        return None
+
+
+def clock_offset(ep_dir: Path, ref_dir: Path) -> float:
+    """Seconds to add to ep_dir's own timestamps to put them on ref_dir's clock
+    (capture_started delta); 0 when either start is unknown, as in the builder."""
+    a, r = load_capture_started(ep_dir), load_capture_started(ref_dir)
+    return (a - r) if (a is not None and r is not None) else 0.0
+
+
+def load_video_timestamps(episode_dir: Path, video_path: Path):
+    """Return per-frame timestamps in seconds (numpy array) for an RPi video.
+
+    Uses frame_timestamps.json if present (ms, relative to recording start).
+    Falls back to uniform timestamps derived from the video's declared fps.
+    """
+    import numpy as np
+
+    ft_path = Path(episode_dir) / "frame_timestamps.json"
+    if ft_path.is_file():
+        with open(ft_path) as f:
+            ts_ms = json.load(f)
+        if ts_ms:  # non-empty; empty [] falls through to the uniform fallback
+            return np.array(ts_ms, dtype=np.float64) / 1000.0
+
+    # Fallback: uniform timestamps
+    import cv2
+    cap = cv2.VideoCapture(str(video_path))
+    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    return np.arange(n_frames, dtype=np.float64) / video_fps

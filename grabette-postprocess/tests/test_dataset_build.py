@@ -360,3 +360,23 @@ def test_build_dataset_multi_fused_poses(tmp_path):
     assert all(np.isclose(float(r["action"][9]), 1.0) for r in ep0)   # right y, fused
     assert all((r["pose_source"] == -1).all() for r in ep1)
     assert all(np.isclose(float(r["action"][9]), 0.0) for r in ep1)   # raw SLAM
+
+
+def test_fused_csv_with_unknown_source_falls_back_to_raw(tmp_path):
+    """A fused CSV whose `source` holds an unknown or empty label is not trusted:
+    the arm keeps its raw SLAM poses (pose_source -1) instead of the recording
+    being skipped or the whole build aborting."""
+    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+    from grabette_postprocess.dataset import _load_arm_streams
+
+    ep = _add_depth(_make_episode(tmp_path / "left"))
+    df = pd.read_csv(ep / "camera_trajectory.csv")
+    df["y"] += 1.0
+    df["source"] = "slam"
+    df.loc[1, "source"] = "from_the_future"
+    df.loc[2, "source"] = None
+    df.to_csv(ep / FUSED_CSV, index=False)
+
+    arm = _load_arm_streams(ep, (64, 64), fused=True)
+    assert (arm["pose_source"] == -1).all()
+    assert np.allclose(arm["actions"][:, 1], 0.0)        # raw y, not the fused +1 m

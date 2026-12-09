@@ -176,17 +176,20 @@ def test_unreachable_segment_is_aligned_by_continuity():
 
 def test_long_gap_is_not_bridged_by_default():
     """A 1 s gap is above bridge_max_gap (0.5 s): neither the head (bridge) nor
-    the hand (slam_aligned) is assumed still across it. The post-gap segment is
-    unregistered and its frames are held (flagged `held`, tagged downstream)."""
+    the hand (slam_aligned) is trusted across it. The post-gap segment keeps its
+    own (exact) motion, chained by continuity, but is flagged `slam_unanchored`
+    instead of being frozen on one pose."""
     rng = np.random.default_rng(5)
-    R, _, _ = make_hand(rng, "R", lost=[(60, 90)], moving_head=False)
+    R, true_R, _ = make_hand(rng, "R", lost=[(60, 90)], moving_head=False)
     res = fuse({"right": R})
     assert res.registration[("right", 1)]["via"] == "unregistered"
     fr = res.hands["right"]
     assert (fr.source[:60] == "slam").all()
-    assert (fr.source[90:] == "held").all()
-    assert not (fr.source == "slam_aligned").any()
-    assert res.report()["hands"]["right"]["sources"]["held"] > 0
+    assert (fr.source[90:] == "slam_unanchored").all()
+    assert not (fr.source == "held").any()
+    rel = inv(fr.T_ref_S[90]) @ fr.T_ref_S[90:]
+    assert_close(rel, inv(true_R[90]) @ true_R[90:])
+    assert res.report()["hands"]["right"]["sources"]["slam_unanchored"] == 110
 
 
 def test_unregistered_first_segment_aligned_to_next():
@@ -272,8 +275,10 @@ def test_fuse_recording_clocks_and_csv(tmp_path, monkeypatch):
     def fake_track(video, intr, calib, **kw):
         side = "left" if 0 in {int(k) for k in calib["markers"]} else "right"
         T = hands[side][0].T_C_cube
-        return {"poses": [{"frame": i + 1, "rvec": Rot.from_matrix(T[i, :3, :3]).as_rotvec().tolist(),
-                           "tvec": T[i, :3, 3].tolist()} for i in range(len(T))]}
+        poses = [{"frame": i + 1, "rvec": Rot.from_matrix(T[i, :3, :3]).as_rotvec().tolist(),
+                  "tvec": T[i, :3, 3].tolist()} for i in range(len(T))]
+        # the mp4 can decode one frame more than frame_timestamps.json lists
+        return {"poses": poses + [dict(poses[-1], frame=len(T) + 1)]}
     monkeypatch.setattr(cube_track_offline, "track_cube", fake_track)
 
     res = fuse_recording({"left": tmp_path / "left", "right": tmp_path / "right"},
@@ -308,3 +313,41 @@ def test_unregistered_segment_not_anchored_on_lone_cube_frames():
     res = fuse({"left": L, "right": R}, ref="left")
     assert res.registration[("right", 0)]["via"] == "unregistered"
     assert (res.hands["right"].source == "unregistered").all()
+
+
+def test_cube_less_start_of_reference_hand_does_not_cut_other_hand():
+    """Left loses tracking (frames 30-40) before any cube is seen (cubes from
+    ~2 s). Its first segment has no edge: registration must root at the left
+    segment that does have cross edges, so the right hand is still fused."""
+    rng = np.random.default_rng(14)
+    L, true_L, wL = make_hand(rng, "L", n=300, lost=[(30, 40)], cube_hidden=[(0, 2.0)])
+    R, true_R, _ = make_hand(rng, "R", n=300, cube_hidden=[(0, 2.0)])
+    res = fuse({"left": L, "right": R}, ref="left")
+    assert res.ref == ("left", 1)
+    fl, fr = res.hands["left"], res.hands["right"]
+    assert not (fr.source == "unregistered").any()
+    assert_close(fr.T_ref_S, wL[1] @ true_R)                 # exact, via cross edge
+    assert_close(fl.T_ref_S[40:], wL[1] @ true_L[40:])
+    assert (fl.source[:30] == "slam_aligned").all()          # 0.33 s gap: chained
+
+
+def test_long_gap_before_first_cube_keeps_tracked_frames_moving():
+    """Same, with a 0.67 s left gap (> bridge_max_gap): the first left segment
+    is tracked, so it keeps its motion (slam_unanchored), never frozen."""
+    rng = np.random.default_rng(15)
+    L, true_L, _ = make_hand(rng, "L", n=300, lost=[(30, 50)], cube_hidden=[(0, 2.0)])
+    R, _, _ = make_hand(rng, "R", n=300, cube_hidden=[(0, 2.0)])
+    fl = fuse({"left": L, "right": R}, ref="left").hands["left"]
+    assert (fl.source[:30] == "slam_unanchored").all()
+    assert not (fl.source[:30] == "held").any()
+    rel = inv(fl.T_ref_S[0]) @ fl.T_ref_S[:30]
+    assert_close(rel, inv(true_L[0]) @ true_L[:30])
+
+
+def test_reference_hand_never_tracked_falls_back_to_other_hand():
+    rng = np.random.default_rng(16)
+    L, _, _ = make_hand(rng, "L", lost=[(0, 200)])
+    R, _, wR = make_hand(rng, "R")
+    res = fuse({"left": L, "right": R}, ref="left")
+    assert res.ref == ("right", 0)
+    assert (res.hands["right"].source == "slam").all()

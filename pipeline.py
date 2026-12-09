@@ -14,7 +14,7 @@ from pathlib import Path
 from grabette_postprocess.convert import convert_episode
 from grabette_postprocess import slam
 from grabette_postprocess.episode_manager import find_episodes
-from grabette_postprocess.checks.trajectory import check_trajectory
+from grabette_postprocess.checks.trajectory import TrajectoryReport, check_trajectory
 from grabette_postprocess.checks.recording import check_recording
 from grabette_postprocess.checks.sync import check_dcam_imu, check_image_trajectory
 
@@ -412,8 +412,8 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
                                  on_progress=on_progress, gate=gate)
         if should_stop and should_stop():
             raise RuntimeError("Stopped by user — nothing pushed.")
-        if on_progress:
-            on_progress(0, 0, "build")  # back from the fusion phase
+    if on_progress:
+        on_progress(0, 0, "build")  # after the fusion phase, so the bar never goes back
     # Tags keyed by recording id, prefixed by role so filtering stays attributable
     # per arm (e.g. left_tracking_lost). Observer arms (casquette) have no SLAM
     # report; their contribution is the fusion outcome (already hand-prefixed).
@@ -613,7 +613,7 @@ def _slam_episode(ep: Path, run_sync: bool = False):
 
 
 def run_slam(episode_dirs, log=print, should_stop=None, on_progress=None,
-             gate=None, run_sync=False) -> list[tuple[Path, "TrajectoryReport"]]:
+             gate=None, run_sync=False) -> list[tuple[Path, TrajectoryReport]]:
     """Convert + SLAM every given episode in parallel.
 
     Takes an explicit episode list (the pre-SLAM review may have dropped some) and
@@ -798,8 +798,6 @@ def build_lerobot(dataset_dir, target_repo, task, root, log=print,
         except Exception as e:
             log(f"  ⚠️ couldn't resolve username for episode traceability: {e}")
 
-    if on_progress:
-        on_progress(0, 0, "build")
     # The schema follows the RAW layout (see build_recordings): a fleet upload
     # ({episode_id}/{role}) builds the role-prefixed schema with every arm it
     # contains — so a bimanual raw dataset yields a bimanual LeRobot dataset here

@@ -13,7 +13,7 @@ Three sources, mirroring the check phases:
                                                  jumps, even when tracking is high)
   - ArUco fusion (casquette recordings, see fusion_tags)
                           → TAG_FUSION_FAILED, {hand}_pose_unregistered,
-                            {hand}_pose_held
+                            {hand}_pose_held, {hand}_pose_unanchored
 
 Auto-derived only — there is no manual tagging path.
 """
@@ -95,6 +95,9 @@ def fusion_tags(report: dict | None) -> list[str]:
         its poses are NOT in the common frame (hand-to-hand geometry unusable).
       - `{hand}_pose_held`: some frames had no estimate at all and hold the
         nearest known pose.
+      - `{hand}_pose_unanchored`: a SLAM segment was chained across a gap longer
+        than the fusion's bridge_max_gap: its motion is exact, its offset to the
+        rest of the hand (and to the other hand) is not.
     """
     if report is None:
         return [TAG_FUSION_FAILED]
@@ -105,4 +108,6 @@ def fusion_tags(report: dict | None) -> list[str]:
             tags.append(f"{hand}_pose_unregistered")
         if src.get("held"):
             tags.append(f"{hand}_pose_held")
+        if src.get("slam_unanchored"):
+            tags.append(f"{hand}_pose_unanchored")
     return tags

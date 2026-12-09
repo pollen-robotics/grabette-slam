@@ -100,7 +100,7 @@ def calibrate_board(video: str, intrinsics: str, block: int = cb.BLOCK_R,
                 if m not in best or sp > best[m][0]:
                     best[m] = (sp, c)
         poses = {}
-        for m, (sp, c) in best.items():
+        for m, (_, c) in best.items():
             sols = _ippe(c, K, D)
             if sols:
                 poses[m] = sols
@@ -127,12 +127,12 @@ def calibrate_board(video: str, intrinsics: str, block: int = cb.BLOCK_R,
             continue
         C = np.array(cand)                   # (N,4,3)
         # densest cluster: max neighbours within cluster radius (max corner L2)
-        best_i, best_n, best_mask = -1, -1, None
+        best_n, best_mask = -1, None
         for i in range(len(C)):
             d = np.max(np.linalg.norm(C - C[i], axis=2), axis=1)   # (N,)
             mask = d < cluster_m
             if mask.sum() > best_n:
-                best_n, best_i, best_mask = int(mask.sum()), i, mask
+                best_n, best_mask = int(mask.sum()), mask
         if best_n >= 3:
             OBJ[int(m)] = np.median(C[best_mask], axis=0).tolist()
             inliers[int(m)] = best_n

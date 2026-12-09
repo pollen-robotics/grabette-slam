@@ -17,7 +17,8 @@ Two segments seen at the same casquette instant give T_WA<-WB = T_WA<-C @
 inverse(T_WB<-C): a "cross" edge (other hand, both cubes visible), estimated
 robustly over all shared instants. Consecutive segments of one hand get a weaker
 "bridge" edge (Tier 0: head assumed still across the gap). Segments are then
-registered into the reference world (the reference hand's first segment),
+registered into the reference world (the reference hand's best-connected
+segment),
 preferring cross edges, and lost frames are filled, in order of preference
 (cube-filled runs are then blended onto the bracketing SLAM poses so no step
 remains at the seams; seam sizes are reported as a quality signal):
@@ -28,6 +29,8 @@ remains at the seams; seam sizes are reported as a quality signal):
     cube_head    own cube visible + casquette pose interpolated in time
     slam_aligned SLAM segment no cube could register, chained by continuity to
                  the nearest known pose (keeps its shape, as raw SLAM would)
+    slam_unanchored same, but across a gap longer than bridge_max_gap: shape
+                 exact, offset to the rest of the hand unknown (tagged)
     interp       SE3 interpolation between this hand's known poses
     held         nothing better: last (or first) known pose held
     unregistered the hand has no link to the reference at all: raw SLAM poses,
@@ -45,8 +48,9 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
+# Append only: the dataset stores the index of each label (pose_source).
 SOURCES = ("slam", "slam_aligned", "cube_direct", "cube_head", "interp", "held",
-           "unregistered")
+           "unregistered", "slam_unanchored")
 
 
 # --------------------------------------------------------------------- SE3 utils
@@ -288,7 +292,11 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
          rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05) -> FusionResult:
     """Register every SLAM segment of every hand into one world and fill gaps.
 
-    ref: hand whose first segment's world is the output frame (default: first key).
+    ref: hand whose world is the output frame (default: first key). The root is
+        its segment linked (via edges) to the most hands, then segments; ties go
+        to the earliest. Its other segments are chained to it by continuity, so
+        a cube-less start no longer cuts the other hand off. A reference hand
+        with no tracked frame at all falls back to the other hands.
     cube_max_gap: max spacing of cube samples to interpolate between (casquette
         runs at 50 fps, so 0.07 s tolerates two dropped detections).
     head_direct_gap / head_interp_gap: max spacing of casquette-pose samples for
@@ -298,7 +306,8 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
         assumed still), and max gap a `slam_aligned` segment is chained across
         (hand assumed still). On real data (countdown 1) every gap actually
         filled was < 0.5 s; beyond, an unseen motion is likely, so the segment
-        is left unregistered and its frames are `held` (tagged downstream).
+        is still chained (its own motion is exact, better than a frozen pose)
+        but labelled `slam_unanchored` (tagged downstream).
     min_cross: min inlier instants for a cross edge.
     """
     names = list(hands)
@@ -345,9 +354,9 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
         adj.setdefault(e.a, []).append((e, False))
         adj.setdefault(e.b, []).append((e, True))
     nodes = [(h, k) for h in names for k in range(len(segs[h]))]
-    if (ref, 0) not in nodes:
-        raise ValueError(f"reference hand {ref!r} has no tracked segment")
-    root = (ref, 0)
+    if not nodes:
+        raise ValueError("no hand has a tracked segment")
+    root = _pick_root(nodes, edges, ref)
     T_ref = {root: np.eye(4)}
     registration = {root: {"via": "reference"}}
     heap: list = []
@@ -455,6 +464,32 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
                         seams=seams)
 
 
+def _pick_root(nodes, edges, ref):
+    """The reference hand's segment whose connected component (any edge) spans
+    the most hands, then the most segments; earliest on ties. Any hand's when the
+    reference hand has no segment."""
+    parent = {n: n for n in nodes}
+
+    def find(n):
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    for e in edges:
+        parent[find(e.a)] = find(e.b)
+    comp: dict = {}
+    for n in nodes:
+        comp.setdefault(find(n), []).append(n)
+
+    def score(n):
+        c = comp[find(n)]
+        return (len({h for h, _ in c}), len(c), -n[1])
+
+    cands = [n for n in nodes if n[0] == ref] or nodes
+    return max(cands, key=score)
+
+
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return segments(~np.asarray(mask, bool))
 
@@ -494,17 +529,21 @@ def _align_unregistered(T_out, src, hd: HandTrack, segs, max_gap: float) -> None
 
     No cube links the segment, so do what the raw SLAM implicitly does: assume no
     motion across the gap, but keep the segment's own shape (better than holding
-    a single pose for its whole length).
+    a single pose for its whole length). Within max_gap: `slam_aligned`. Then
+    whatever is left (a longer gap, or chained to such a segment) is chained the
+    same way but labelled `slam_unanchored`: its offset is not trustworthy.
     """
-    changed = True
-    while changed:   # a newly chained segment can anchor the next one
-        changed = False
-        for s0, s1 in segs:
-            if src[s0] == "":
-                changed |= _align_one(T_out, src, hd, s0, s1, max_gap)
+    for gap, label in ((max_gap, "slam_aligned"), (np.inf, "slam_unanchored")):
+        changed = True
+        while changed:   # a newly chained segment can anchor the next one
+            changed = False
+            for s0, s1 in segs:
+                if src[s0] == "":
+                    changed |= _align_one(T_out, src, hd, s0, s1, gap, label)
 
 
-def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float) -> bool:
+def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float,
+               label: str = "slam_aligned") -> bool:
     """Chain one segment to the nearest known pose within max_gap; True if done."""
     known = np.flatnonzero(src != "")
     before, after = known[known < s0], known[known >= s1]
@@ -519,7 +558,7 @@ def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float) -> b
     if dt > max_gap:
         return False
     T_out[s0:s1] = T_out[k] @ inv(hd.T_W_S[edge]) @ hd.T_W_S[s0:s1]
-    src[s0:s1] = "slam_aligned"
+    src[s0:s1] = label
     return True
 
 
@@ -527,17 +566,6 @@ def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float) -> b
 
 FUSED_CSV = "camera_trajectory_fused.csv"
 REPORT_JSON = "aruco_fusion_report.json"
-
-
-def _capture_started(d) -> float:
-    import json
-    from datetime import datetime
-    from pathlib import Path
-    meta = json.loads((Path(d) / "metadata.json").read_text())
-    iso = (meta.get("sync") or {}).get("capture_started_utc")
-    if not iso:
-        raise ValueError(f"{d}/metadata.json has no sync.capture_started_utc")
-    return datetime.fromisoformat(iso).timestamp()
 
 
 def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
@@ -552,27 +580,29 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
     casquette_dir: raw_video.mp4 + frame_timestamps.json + metadata.json.
     calibs / urdfs: per-arm cube calibration and URDF (default: packaged; the
         left cube is block 0, the right block 1).
-    Every clock is put on the first arm's via capture_started_utc, as in
-    build_dataset_multi. With `write`, each arm gets FUSED_CSV (the trajectory
+    Every clock is put on the first arm's via capture_started_utc, and the
+    casquette frame times are read, exactly as in build_dataset_multi (shared
+    helpers in episode_files). Cube detections on decoded frames past the
+    timestamp list (an mp4 can decode one more frame) are dropped. With `write`, each arm gets FUSED_CSV (the trajectory
     format + a `source` column; `is_lost` keeps the raw SLAM flag) and the
     casquette dir gets REPORT_JSON.
     """
     import json
     from pathlib import Path
 
-    import pandas as pd
-
     from . import default_calib_path, default_intrinsics_path, default_urdf_path
     from .cube_track_offline import track_cube
     from .urdf_frames import frame_from_urdf
+    from ..episode_files import clock_offset, load_video_timestamps
     from ..episode_manager import find_trajectory_csv
+    from ..trajectory import load_trajectory_csv
 
     names = list(arms)
     ref = ref or names[0]
     casq = Path(casquette_dir)
-    t0 = _capture_started(arms[names[0]])
-    cas_ts = np.asarray(json.loads((casq / "frame_timestamps.json").read_text()), float) / 1000
-    cas_ts = cas_ts + _capture_started(casq) - t0
+    ref_dir = arms[names[0]]
+    video = casq / "raw_video.mp4"
+    cas_ts = load_video_timestamps(casq, video) + clock_offset(casq, ref_dir)
     intr = str(intrinsics or default_intrinsics_path())
 
     hands, dfs = {}, {}
@@ -585,16 +615,17 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
         traj = find_trajectory_csv(Path(arms[side]))
         if traj is None:
             raise FileNotFoundError(f"no SLAM trajectory CSV in {arms[side]}")
-        df = pd.read_csv(traj)
+        df = load_trajectory_csv(traj)
         dfs[side] = (df, traj)
-        trk = track_cube(str(casq / "raw_video.mp4"), intr,
+        trk = track_cube(str(video), intr,
                          calib if isinstance(calib, dict) else json.load(open(calib)),
                          verbose=False)
-        fr = np.array([p["frame"] for p in trk["poses"]], int) - 1   # 1-based
-        T_C_cube = (mats_from_xyzrotvec(np.array([p["tvec"] for p in trk["poses"]]),
-                                        np.array([p["rvec"] for p in trk["poses"]]))
-                    if len(fr) else np.zeros((0, 4, 4)))
-        t = df["timestamp"].to_numpy(float) + _capture_started(arms[side]) - t0
+        poses = [p for p in trk["poses"] if p["frame"] - 1 < len(cas_ts)]   # 1-based
+        fr = np.array([p["frame"] for p in poses], int) - 1
+        T_C_cube = (mats_from_xyzrotvec(np.array([p["tvec"] for p in poses]),
+                                        np.array([p["rvec"] for p in poses]))
+                    if poses else np.zeros((0, 4, 4)))
+        t = df["timestamp"].to_numpy(float) + clock_offset(arms[side], ref_dir)
         hands[side] = HandTrack(
             t=t,
             T_W_S=mats_from_xyzquat(df[["x", "y", "z"]].to_numpy(float),

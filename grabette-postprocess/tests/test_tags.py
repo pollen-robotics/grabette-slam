@@ -73,3 +73,5 @@ def test_fusion_tags():
         "left": {"sources": {"slam": 95, "held": 5}}}}
     assert fusion_tags(rep) == ["left_pose_held", "right_pose_unregistered"]
     assert fusion_tags({"hands": {"left": {"sources": {"slam": 10}}}}) == []
+    assert fusion_tags({"hands": {"left": {"sources": {"slam": 10, "slam_unanchored": 4}}}}
+                       ) == ["left_pose_unanchored"]

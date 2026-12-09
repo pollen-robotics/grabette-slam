@@ -26,6 +26,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 from . import cube_board as cb
 from ._intrinsics import load_fisheye_intrinsics
+from .slam_fusion import rot_angle_deg
 
 EYE = np.eye(3)
 GATE_PX = 5.0
@@ -48,10 +49,6 @@ def _side_px(c):
 def _reproj(objp, imgp, rv, tv, K, D):
     p, _ = cv2.fisheye.projectPoints(objp, rv, tv, K, D)
     return float(np.sqrt(np.mean(np.sum((p.reshape(-1, 2) - imgp.reshape(-1, 2)) ** 2, axis=1))))
-
-
-def _rot_deg(Ra, Rb):
-    return float(np.degrees(np.arccos(np.clip((np.trace(Ra @ Rb.T) - 1) / 2, -1, 1))))
 
 
 def track_cube(video: str, intrinsics: str, calib, window: int = 7,
@@ -134,7 +131,7 @@ def track_cube(video: str, intrinsics: str, calib, window: int = 7,
             for ck in C:
                 best_c, bj = float("inf"), -1
                 for j, cj in enumerate(cands[prev]):
-                    tc = cost[prev][j] + _rot_deg(cj["R"], ck["R"]) + T_W * float(np.linalg.norm(cj["t"] - ck["t"]))
+                    tc = cost[prev][j] + float(rot_angle_deg(cj["R"] @ ck["R"].T)) + T_W * float(np.linalg.norm(cj["t"] - ck["t"]))
                     if tc < best_c:
                         best_c, bj = tc, j
                 cost[i].append(best_c + U_W * ck["reproj"]); back[i].append(bj)
@@ -175,7 +172,7 @@ def track_cube(video: str, intrinsics: str, calib, window: int = 7,
         disp = fr.copy() if save else None
         best = draw_data[i]
         if save:
-            for m, (sp, c) in best.items():
+            for _, c in best.values():
                 cv2.polylines(disp, [c.astype(int)], True, (0, 200, 0), 1)
         if sm[i] is not None:
             R, t = sm[i]
