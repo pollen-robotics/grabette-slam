@@ -315,7 +315,7 @@ def fuse_recordings(groups, log=print, should_stop=None, on_progress=None,
         from an older run's output.
     Returns {episode_id: report | None} for the recordings with a casquette
     (None = fusion failed)."""
-    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+    from grabette_postprocess.pose_sources import FUSED_CSV
 
     for group in groups.values():
         for role, d in group.items():

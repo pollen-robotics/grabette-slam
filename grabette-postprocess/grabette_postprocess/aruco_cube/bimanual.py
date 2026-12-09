@@ -28,30 +28,20 @@ from scipy.spatial.transform import Rotation as Rot
 
 from ._intrinsics import load_fisheye_intrinsics  # noqa: F401 (kept for API symmetry)
 from .cube_track_offline import track_cube
+from .slam_fusion import inv as invert
+from .slam_fusion import mats_from_xyzrotvec
 
 
 def pose_to_mat(pose: dict) -> np.ndarray:
     """A {rvec, tvec} pose -> 4x4 homogeneous transform."""
-    R = Rot.from_rotvec(np.asarray(pose["rvec"], float)).as_matrix()
-    t = np.asarray(pose["tvec"], float).reshape(3)
-    T = np.eye(4)
-    T[:3, :3] = R
-    T[:3, 3] = t
-    return T
+    return mats_from_xyzrotvec(np.asarray(pose["tvec"], float).reshape(1, 3),
+                               np.asarray(pose["rvec"], float).reshape(1, 3))[0]
 
 
 def mat_to_pose(T: np.ndarray) -> dict:
     """A 4x4 transform -> {rvec, tvec}."""
     return {"rvec": Rot.from_matrix(T[:3, :3]).as_rotvec().tolist(),
             "tvec": T[:3, 3].tolist()}
-
-
-def invert(T: np.ndarray) -> np.ndarray:
-    """Inverse of a rigid 4x4 transform."""
-    Ti = np.eye(4)
-    Ti[:3, :3] = T[:3, :3].T
-    Ti[:3, 3] = -T[:3, :3].T @ T[:3, 3]
-    return Ti
 
 
 def track_bimanual(video: str, intrinsics: str, calib_L, calib_R, window: int = 7,

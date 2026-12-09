@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 from grabette_postprocess.convert import fit_device_to_host_s
-from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV, SOURCES
+from grabette_postprocess.pose_sources import FUSED_CSV, SOURCES
 from grabette_postprocess.episode_manager import find_trajectory_csv
 from grabette_postprocess.trajectory import (
     load_trajectory_csv,
@@ -151,8 +151,6 @@ def _load_video_frames_indexed(video_path: Path, size: tuple[int, int],
             if i >= max_idx:
                 break
     return cache
-
-
 
 
 def _load_dcam_timestamps(episode_dir: Path, side: str = "left") -> np.ndarray | None:
@@ -579,8 +577,6 @@ def build_dataset(
     print(f"\nDataset complete: {repo_id}")
     if root:
         print(f"  Location: {root}")
-
-
 
 
 def _pose_source_codes(df) -> np.ndarray | None:

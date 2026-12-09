@@ -317,7 +317,7 @@ def test_build_dataset_multi_fused_poses(tmp_path):
     """With a casquette, actions come from the fused CSV when the fusion step
     wrote one, `pose_source` carries its per-frame codes, and an arm without a
     fused CSV is marked raw (-1) and makes the episode's pose_frame "raw"."""
-    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+    from grabette_postprocess.pose_sources import FUSED_CSV
     from grabette_postprocess.dataset import POSE_SOURCES, build_dataset_multi
 
     groups = {}
@@ -366,7 +366,7 @@ def test_fused_csv_with_unknown_source_falls_back_to_raw(tmp_path):
     """A fused CSV whose `source` holds an unknown or empty label is not trusted:
     the arm keeps its raw SLAM poses (pose_source -1) instead of the recording
     being skipped or the whole build aborting."""
-    from grabette_postprocess.aruco_cube.slam_fusion import FUSED_CSV
+    from grabette_postprocess.pose_sources import FUSED_CSV
     from grabette_postprocess.dataset import _load_arm_streams
 
     ep = _add_depth(_make_episode(tmp_path / "left"))
@@ -380,3 +380,14 @@ def test_fused_csv_with_unknown_source_falls_back_to_raw(tmp_path):
     arm = _load_arm_streams(ep, (64, 64), fused=True)
     assert (arm["pose_source"] == -1).all()
     assert np.allclose(arm["actions"][:, 1], 0.0)        # raw y, not the fused +1 m
+
+
+def test_dataset_import_does_not_need_cv2_aruco():
+    """The builder only needs the fusion's names (pose_sources): importing it must
+    not load the aruco_cube package, whose import requires cv2.aruco (contrib).
+    Otherwise every build, casquette or not, breaks where cv2.aruco is missing."""
+    import subprocess
+    import sys
+    code = ("import sys, grabette_postprocess.dataset; "
+            "sys.exit('grabette_postprocess.aruco_cube' in sys.modules)")
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0

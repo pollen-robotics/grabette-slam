@@ -48,9 +48,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
-# Append only: the dataset stores the index of each label (pose_source).
-SOURCES = ("slam", "slam_aligned", "cube_direct", "cube_head", "interp", "held",
-           "unregistered", "slam_unanchored")
+from ..pose_sources import FUSED_CSV, REPORT_JSON, SOURCES  # noqa: F401 (re-exported)
 
 
 # --------------------------------------------------------------------- SE3 utils
@@ -564,10 +562,6 @@ def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float,
 
 # ------------------------------------------------------------- recording wrapper
 
-FUSED_CSV = "camera_trajectory_fused.csv"
-REPORT_JSON = "aruco_fusion_report.json"
-
-
 def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
                    calibs: dict | None = None, urdfs: dict | None = None,
                    intrinsics=None, cube_lag: float = 0.04, write: bool = True,
@@ -583,9 +577,10 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
     Every clock is put on the first arm's via capture_started_utc, and the
     casquette frame times are read, exactly as in build_dataset_multi (shared
     helpers in episode_files). Cube detections on decoded frames past the
-    timestamp list (an mp4 can decode one more frame) are dropped. With `write`, each arm gets FUSED_CSV (the trajectory
-    format + a `source` column; `is_lost` keeps the raw SLAM flag) and the
-    casquette dir gets REPORT_JSON.
+    timestamp list (an mp4 can decode one more frame) are dropped.
+    With `write`, each arm gets FUSED_CSV (the trajectory format + a `source`
+    column; `is_lost` keeps the raw SLAM flag) and the casquette dir gets
+    REPORT_JSON.
     """
     import json
     from pathlib import Path
@@ -617,9 +612,9 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
             raise FileNotFoundError(f"no SLAM trajectory CSV in {arms[side]}")
         df = load_trajectory_csv(traj)
         dfs[side] = (df, traj)
-        trk = track_cube(str(video), intr,
-                         calib if isinstance(calib, dict) else json.load(open(calib)),
-                         verbose=False)
+        if not isinstance(calib, dict):
+            calib = json.loads(Path(calib).read_text())
+        trk = track_cube(str(video), intr, calib, verbose=False)
         poses = [p for p in trk["poses"] if p["frame"] - 1 < len(cas_ts)]   # 1-based
         fr = np.array([p["frame"] for p in poses], int) - 1
         T_C_cube = (mats_from_xyzrotvec(np.array([p["tvec"] for p in poses]),
