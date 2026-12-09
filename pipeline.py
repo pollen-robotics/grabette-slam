@@ -371,6 +371,8 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     content_kwargs(keep)  # validate before any work
     roles = sorted(roles) if roles else detect_roles(episodes)
     if not roles:
+        if on_progress:
+            on_progress(0, 0, "build")
         tags_by_recording = {ep.name: episode_tags(ep, report_by_ep.get(ep))
                              for ep in episodes}
         content, lines = content_plan(episodes, keep, unit="episode",
