@@ -9,7 +9,7 @@ grabette_postprocess.trajectory; this module only judges quality.
 """
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +37,62 @@ class TrajectoryReport:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     verdict: str = "UNKNOWN"
+    # Set when tracking was re-judged on an ArUco-fused trajectory
+    # (fused_trajectory_report): the SLAM-alone figure, for comparison.
+    raw_tracking_pct: float | None = None
+
+
+# Tracked-frame share (%) below which tracking is an error / a warning.
+TRACKING_ERROR_PCT = 50.0
+TRACKING_WARN_PCT = 75.0
+
+
+def _tracking_findings(n_tracked: int, tracking_pct: float) -> tuple[list[str], list[str]]:
+    """(errors, warnings) about the share of tracked frames."""
+    if n_tracked < 2:
+        return [f"Only {n_tracked} tracked frames"], []
+    if tracking_pct < TRACKING_ERROR_PCT:
+        return [f"Very low tracking: {tracking_pct:.1f}%"], []
+    if tracking_pct < TRACKING_WARN_PCT:
+        return [], [f"Low tracking: {tracking_pct:.1f}%"]
+    return [], []
+
+
+def _is_tracking_finding(msg: str) -> bool:
+    return (msg.startswith(("Very low tracking:", "Low tracking:"))
+            or (msg.startswith("Only ") and msg.endswith(" tracked frames")))
+
+
+def trajectory_verdict(report: TrajectoryReport) -> str:
+    if report.n_tracked < 2:
+        return "FAIL"
+    return "BAD" if report.errors else "WARN" if report.warnings else "GOOD"
+
+
+def fused_trajectory_report(report: TrajectoryReport, is_lost) -> TrajectoryReport:
+    """The report of an arm built from its ArUco-fused trajectory, as the dataset
+    will hold it: tracking judged on the fused is_lost (dataset.fused_is_lost,
+    where the frames the casquette filled count as tracked), the motion checks
+    (speed, jumps, drift, zigzag) kept from the raw SLAM. raw_tracking_pct keeps
+    the SLAM-alone figure. A new report; `report` is left as it is."""
+    lost = np.asarray(is_lost, dtype=bool)
+    out = replace(report,
+                  errors=[m for m in report.errors if not _is_tracking_finding(m)],
+                  warnings=[m for m in report.warnings if not _is_tracking_finding(m)])
+    if out.raw_tracking_pct is None:
+        out.raw_tracking_pct = report.tracking_pct
+    out.n_frames = len(lost)
+    out.n_lost = int(lost.sum())
+    out.n_tracked = out.n_frames - out.n_lost
+    out.tracking_pct = 100.0 * out.n_tracked / out.n_frames if out.n_frames else 0.0
+    if report.n_tracked < 2 and out.n_tracked >= 2:
+        # check_trajectory stopped before the motion checks: nothing to keep.
+        out.warnings.append("Motion not checked: SLAM alone tracked fewer than 2 frames")
+    errors, warnings = _tracking_findings(out.n_tracked, out.tracking_pct)
+    out.errors += errors
+    out.warnings += warnings
+    out.verdict = trajectory_verdict(out)
+    return out
 
 
 def check_trajectory(
@@ -63,7 +119,7 @@ def check_trajectory(
     report.tracking_pct = 100.0 * report.n_tracked / report.n_frames if report.n_frames > 0 else 0.0
 
     if report.n_tracked < 2:
-        report.errors.append(f"Only {report.n_tracked} tracked frames")
+        report.errors += _tracking_findings(report.n_tracked, report.tracking_pct)[0]
         report.verdict = "FAIL"
         return report
 
@@ -152,17 +208,10 @@ def check_trajectory(
         )
 
     # Tracking rate
-    if report.tracking_pct < 50:
-        report.errors.append(f"Very low tracking: {report.tracking_pct:.1f}%")
-    elif report.tracking_pct < 75:
-        report.warnings.append(f"Low tracking: {report.tracking_pct:.1f}%")
+    errors, warnings = _tracking_findings(report.n_tracked, report.tracking_pct)
+    report.errors += errors
+    report.warnings += warnings
 
-    # Verdict
-    if report.errors:
-        report.verdict = "BAD"
-    elif report.warnings:
-        report.verdict = "WARN"
-    else:
-        report.verdict = "GOOD"
+    report.verdict = trajectory_verdict(report)
 
     return report

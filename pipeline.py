@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -334,10 +335,93 @@ def fuse_recordings(groups, log=print, should_stop=None, on_progress=None,
     return reports
 
 
+def _attach_casquette(groups) -> bool:
+    """Attach the casquette OBSERVER arm to each recording, in place: camera-only,
+    never SLAM'd (find_episode_dirs anchors on the depth-camera video), so it is
+    absent from the SLAM episodes. Each recording's casquette stream sits at
+    {episode_id}/casquette/ alongside the SLAM arms. True if any was found."""
+    found = False
+    for group in groups.values():
+        if not group:
+            continue
+        cdir = next(iter(group.values())).parent / "casquette"
+        if cdir.is_dir() and (cdir / "raw_video.mp4").is_file():
+            group["casquette"] = cdir
+            found = True
+    return found
+
+
+# A fusion tag on a hand, as said in its trajectory report. All warnings for now:
+# the take is kept and flagged (its tags say the same in the dataset), even an
+# unregistered hand, whose hand-to-hand geometry is unusable.
+_FUSION_FINDINGS = {
+    "pose_unregistered": "ArUco fusion: no cube links this hand to the other one "
+                         "— its poses are not in the common frame",
+    "pose_held": "ArUco fusion: some frames had no pose and hold the nearest known one",
+    "pose_unanchored": "ArUco fusion: a SLAM segment is chained across a long gap "
+                       "— its offset to the rest is not known",
+}
+
+
+def fused_quality(slam_results, roles=None, log=print, should_stop=None,
+                  on_progress=None, gate=None):
+    """Judge each arm on the trajectory the dataset will be built from.
+
+    An arm recorded with a casquette is built from its ArUco-fused trajectory, the
+    SLAM gaps the cubes filled no longer lost: so fuse the recordings first
+    (fuse_recordings) and re-judge tracking on the fused is_lost
+    (checks.trajectory.fused_trajectory_report), plus what the fusion itself
+    reports, as warnings: the take is kept and flagged (see _FUSION_FINDINGS; a
+    failed fusion leaves two arms in separate worlds, a lone arm only loses the
+    gap filling). Other arms keep their SLAM report.
+
+    slam_results: [(arm_dir, TrajectoryReport)] as run_slam returns them.
+    Returns (fusion, reports, status): fusion as fuse_recordings returns it, to
+    hand to build_recordings so it does not fuse again; reports, the
+    [(arm_dir, report)] to judge by, in the same order; status, {arm_dir:
+    "fused" | "failed"} for the arms of a recording with a casquette."""
+    from grabette_postprocess.checks.tags import fusion_tags
+    from grabette_postprocess.checks.trajectory import (trajectory_verdict,
+                                                        fused_trajectory_report)
+    from grabette_postprocess.dataset import fused_lost_mask
+
+    by_ep = dict(slam_results)
+    roles = sorted(roles) if roles else detect_roles(list(by_ep))
+    groups = pair_episodes_by_role(list(by_ep)) if roles else {}
+    if not groups or not _attach_casquette(groups):
+        return {}, list(slam_results), {}
+    fusion = fuse_recordings(groups, log=log, should_stop=should_stop,
+                             on_progress=on_progress, gate=gate)
+    status = {}
+    for ep_id, freport in fusion.items():
+        arms = {r: d for r, d in groups[ep_id].items() if r != "casquette"}
+        tags = fusion_tags(freport)
+        for role, d in arms.items():
+            rep = by_ep.get(d)
+            if rep is None:
+                continue
+            if freport is None:
+                status[d] = "failed"
+                msg = "ArUco fusion failed: raw SLAM poses kept, " + (
+                    "arms in separate worlds" if len(arms) > 1 else "gaps not filled")
+                rep = replace(rep, warnings=[*rep.warnings, msg])
+            else:
+                status[d] = "fused"
+                mask = fused_lost_mask(d)
+                if mask is not None:
+                    rep = fused_trajectory_report(rep, mask)
+                found = [_FUSION_FINDINGS[t[len(role) + 1:]] for t in tags
+                         if t.startswith(role + "_") and t[len(role) + 1:] in _FUSION_FINDINGS]
+                rep = replace(rep, warnings=[*rep.warnings, *found])
+            rep.verdict = trajectory_verdict(rep)
+            by_ep[d] = rep
+    return fusion, [(ep, by_ep[ep]) for ep, _ in slam_results], status
+
+
 def build_recordings(target_repo, task, root, episodes, report_by_ep,
                      roles=None, source_user=None, log=print, keep=None,
                      declined=(), should_stop=None, on_progress=None,
-                     gate=None) -> list:
+                     gate=None, fusion=None) -> list:
     """Build the LeRobot dataset on disk from the kept episode dirs, picking the
     schema from the raw layout. Shared by the UI run (build_lerobot) and the
     headless REST run so both produce the SAME dataset for the same raw input.
@@ -359,6 +443,8 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     world with the SLAM gaps filled, plus a per-frame `pose_source` (see
     dataset.build_dataset_multi) and fusion tags (checks.tags.fusion_tags).
     should_stop / on_progress / gate: as in _run_parallel, for that phase.
+    fusion: the fusion already run on these arms (fused_quality), reused as is;
+        None → fused here.
 
     Returns the list of built recordings (recording ids in the role layout,
     episode dirs in the flat one); callers use its length as the episode count.
@@ -389,17 +475,7 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     # never uploaded) — skip it here rather than deep inside the builder, so the
     # returned count matches what is actually written.
     groups = pair_episodes_by_role(episodes)
-    # Attach casquette OBSERVER arms: camera-only, never SLAM'd (find_episode_dirs
-    # anchors on oakd_left.mp4), so they're absent from `episodes`. Each recording's
-    # casquette stream sits at {episode_id}/casquette/ alongside the SLAM arms.
-    casquette_found = False
-    for group in groups.values():
-        if not group:
-            continue
-        cdir = next(iter(group.values())).parent / "casquette"
-        if cdir.is_dir() and (cdir / "raw_video.mp4").is_file():
-            group["casquette"] = cdir
-            casquette_found = True
+    casquette_found = _attach_casquette(groups)
     if casquette_found and "casquette" not in roles:
         roles = [*roles, "casquette"]
     for ep_id in sorted(groups):
@@ -410,10 +486,14 @@ def build_recordings(target_repo, task, root, episodes, report_by_ep,
     if not groups:
         raise RuntimeError(
             f"No recording has all the arms ({'+'.join(roles)}) — nothing to push.")
-    fusion = {}
-    if "casquette" in roles:
+    if fusion is not None:
+        fusion = {ep_id: r for ep_id, r in fusion.items() if ep_id in groups}
+    elif "casquette" in roles:
         fusion = fuse_recordings(groups, log=log, should_stop=should_stop,
                                  on_progress=on_progress, gate=gate)
+    else:
+        fusion = {}
+    if "casquette" in roles:
         if should_stop and should_stop():
             raise RuntimeError("Stopped by user — nothing pushed.")
     if on_progress:
@@ -705,7 +785,8 @@ def build_lerobot(dataset_dir, target_repo, task, root, log=print,
     """Check + SLAM + build the LeRobot dataset on disk under `root`.
 
     Pipeline: completeness/sync prechecks → (pre_review drop) → (content review)
-    → convert+SLAM → (trajectory review drop) → build. Returns the list of built recordings — one
+    → convert+SLAM → ArUco fusion and fused judgement (fused_quality, with a
+    casquette) → (trajectory review drop) → build. Returns the list of built recordings — one
     entry per LeRobot episode written, so len() is the episode count to push (see
     build_recordings: recording ids in the fleet's role layout, episode dirs in
     the flat one). Does NOT push — call push_lerobot() afterwards. Splitting build from push lets
@@ -785,6 +866,14 @@ def build_lerobot(dataset_dir, target_repo, task, root, log=print,
     if not results:
         raise RuntimeError("No episode produced a trajectory; nothing to push.")
 
+    # Judge each arm on the trajectory the dataset will hold (ArUco-fused when a
+    # casquette recorded it), so the review never offers to drop a take the
+    # casquette made usable. The build reuses this fusion.
+    fusion, results, _ = fused_quality(results, log=log, should_stop=should_stop,
+                                       on_progress=on_progress, gate=gate)
+    if should_stop and should_stop():
+        raise RuntimeError("Stopped by user — nothing pushed.")
+
     # Episode review: let the caller drop flagged episodes before building. The
     # callback may block (e.g. waiting on user input) — keep it after the stop
     # check above so a cancel during SLAM never reaches it.
@@ -823,7 +912,7 @@ def build_lerobot(dataset_dir, target_repo, task, root, log=print,
     return build_recordings(target_repo, task, root, processed, report_by_ep,
                             source_user=source_user, log=log, keep=keep,
                             declined=declined, should_stop=should_stop,
-                            on_progress=on_progress, gate=gate)
+                            on_progress=on_progress, gate=gate, fusion=fusion)
 
 
 def push_lerobot(target_repo, task, root, n_episodes, to_branch=False,

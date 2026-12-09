@@ -259,6 +259,8 @@ def _run_pipeline_headless(job_id: str, source_repo: str, target_repo: str,
 
     exclude_fail: drop episodes with trajectory verdict FAIL.
     exclude_bad:  drop all BAD episodes.
+                  Both judge the trajectory the dataset holds: ArUco-fused when a
+                  casquette recorded the take (pipeline.fused_quality).
     private:      create the LeRobot dataset repo as private.
     run_sync:     enable the debug-only sync diagnostics (off by default).
     keep_raw:     leave the raw source dataset alone (the default — nothing
@@ -310,8 +312,8 @@ def _run_pipeline_headless(job_id: str, source_repo: str, target_repo: str,
 
         with contextlib.redirect_stdout(type("W", (), {"write": lambda s, m: log(m.rstrip()) or None, "flush": lambda s: None})()): # noqa: E501
             from pipeline import (build_recordings, episode_label,
-                                  find_episode_dirs, precheck_episodes, run_slam,
-                                  push_lerobot)
+                                  find_episode_dirs, fused_quality,
+                                  precheck_episodes, run_slam, push_lerobot)
 
             episodes = find_episode_dirs(Path(raw))
             if not episodes:
@@ -349,6 +351,13 @@ def _run_pipeline_headless(job_id: str, source_repo: str, target_repo: str,
                 slam_results = run_slam(slam_input, log=log, run_sync=run_sync)
                 slam_succeeded = {ep for ep, _ in slam_results}
 
+                # Judge each take as the dataset will hold it: with a casquette,
+                # the ArUco-fused trajectories, so neither a check nor the
+                # exclude_* filters below drop a take the casquette made usable.
+                # The build below reuses this fusion instead of running it again.
+                fusion, slam_results, fusion_status = fused_quality(
+                    slam_results, roles=roles, log=log)
+
                 # Record SLAM failures (no trajectory produced at all).
                 for ep in slam_input:
                     if ep not in slam_succeeded:
@@ -382,6 +391,11 @@ def _run_pipeline_headless(job_id: str, source_repo: str, target_repo: str,
                         "n_lost": report.n_lost,
                         "n_jumps": report.n_jumps,
                         "total_distance_m": round(report.total_distance_m, 2),
+                        # Set when tracking was judged on the ArUco-fused trajectory:
+                        # SLAM alone, and whether the fusion worked ("fused" / "failed").
+                        "raw_tracking_pct": (None if report.raw_tracking_pct is None
+                                             else round(report.raw_tracking_pct, 1)),
+                        "fusion": fusion_status.get(ep),
                         "errors": list(report.errors),
                         "warnings": list(report.warnings),
                         "excluded": excluded,
@@ -411,7 +425,7 @@ def _run_pipeline_headless(job_id: str, source_repo: str, target_repo: str,
                     report_by_ep = {ep: rep for ep, rep in slam_results}
                     built = build_recordings(target_repo, task, ds_root, kept,
                                              report_by_ep, roles=roles, log=log,
-                                             keep=keep)
+                                             keep=keep, fusion=fusion)
                     n_built = len(built)
                     n, link, _mode = push_lerobot(target_repo, task, ds_root,
                                                   n_built, token=token, log=log,

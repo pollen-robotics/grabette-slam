@@ -382,6 +382,7 @@ def _run(source_repo, target_repo, task, run_sync, keep, oauth_token, to_branch,
         items = [
             {"name": episode_label(ep), "verdict": rep.verdict,
              "n_tracked": rep.n_tracked, "tracking_pct": rep.tracking_pct,
+             "raw_tracking_pct": rep.raw_tracking_pct,
              "total_distance_m": rep.total_distance_m, "duration_s": rep.duration_s,
              "median_step_mm": rep.median_step_mm, "median_angle_deg": rep.median_angle_deg,
              "n_jumps": rep.n_jumps,
