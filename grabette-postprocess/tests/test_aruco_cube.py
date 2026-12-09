@@ -137,19 +137,38 @@ def test_frame_from_urdf_chains_fixed_joints(tmp_path):
 
 
 def test_vendored_urdf_dcam_left_to_aruco():
-    """The shipped grabette URDFs give the known T_dcam_left<-aruco per hand."""
-    from grabette_postprocess.aruco_cube import default_urdf_path, frame_from_urdf
+    """The shipped grabette URDFs give the known T_dcam_left<-aruco per hand.
+
+    2026-12-03 export: dcam_left is the depth camera's own left eye on both
+    hands, so the right is now the x-mirror of the left (+0.009 vs -0.009).
+    The previous right URDF had dcam_left/dcam_right swapped: its dcam_left
+    sat on the camera's right eye, 18 mm further out, which gave x = +0.027
+    (= 0.009 + 0.018 baseline). The two eyes of the CAD camera also differ by
+    0.026 mm in height (grip z 0.0322771 vs 0.0322514), so the right's y moved
+    -0.061848 -> -0.061874 with the swap (the left keeps -0.061848).
+
+    2026-12-07 (#42 D1): both eyes moved 13.240 mm back along their own
+    optical axis (z) to the hand-eye-measured depth, so the cube is 13.240 mm
+    nearer along the eye's z: z -0.077132 -> -0.063892 on both hands, x / y /
+    rotation unchanged (new = Trans(0, 0, +0.013240) . old; gate
+    tests/reference/aruco_depth_diff.py)."""
+    from grabette_postprocess import grabette_names as names
+    from grabette_postprocess.aruco_cube import (default_cube_extrinsic,
+                                                 default_urdf_path, frame_from_urdf)
     from scipy.spatial.transform import Rotation as Rot
 
-    expect = {  # (xyz, roll about X) computed from the OnShape exports
-        "left":  ([-0.009000, -0.061848, -0.077132], 2.792530),
-        "right": ([+0.027000, -0.061848, -0.077132], 2.792530),
+    expect = {  # (xyz, roll about X) computed from the OnShape exports (+ D1 depth)
+        "left":  ([-0.009000, -0.061848, -0.063892], 2.792530),
+        "right": ([+0.009000, -0.061874, -0.063892], 2.792530),
     }
     for side, (xyz, roll) in expect.items():
-        T = frame_from_urdf(str(default_urdf_path(side)), "dcam_left", "aruco")
+        s = names.side_of(side)
+        T = frame_from_urdf(str(default_urdf_path(side)),
+                            names.frame(s, "dcam_left"), names.frame(s, "aruco"))
         np.testing.assert_allclose(T[:3, 3], xyz, atol=1e-5)
         rpy = Rot.from_matrix(T[:3, :3]).as_euler("xyz")
         np.testing.assert_allclose(rpy, [roll, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_array_equal(default_cube_extrinsic(side), T)
 
 
 def test_to_grip_relative_identity_extrinsics():

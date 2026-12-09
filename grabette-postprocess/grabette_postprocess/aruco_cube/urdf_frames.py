@@ -1,10 +1,13 @@
 """Resolve fixed transforms between grabette URDF frames.
 
-The grabette origin / SLAM frame is the depth-left lens `dcam_left`. The ArUco
-cube is a fixed `aruco` frame in the URDF. `frame_from_urdf(urdf, "dcam_left",
-"aruco")` returns T_dcam_left<-aruco (4x4) by chaining the URDF's fixed joints,
+The grabette origin / SLAM frame is the depth camera's own left eye, the URDF
+frame `<s>_dcam_left` (it records the stream dcam_left.mp4). The ArUco cube is
+a fixed `<s>_aruco` frame in the URDF (s = r / l, names from
+grabette_postprocess.grabette_names). `frame_from_urdf(urdf, <s>_dcam_left,
+<s>_aruco)` returns T_dcam_left<-aruco (4x4) by chaining the URDF's fixed joints,
 which is exactly the grip<-cube extrinsic `bimanual.to_grip_relative` needs and
-the rigid link used to merge cube tracking with grabette SLAM.
+the rigid link used to merge cube tracking with grabette SLAM
+(`aruco_cube.default_cube_extrinsic(side)` does it for the vendored URDFs).
 
 Keeping the URDF as the single source of truth means CAD changes flow through by
 re-export — no extrinsic constants to drift.
