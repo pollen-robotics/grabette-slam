@@ -9,8 +9,9 @@ For each episode, checks the recordings produced by the current rig:
   - Gripper                    : angle_data.json (joint angles)
   - SLAM outputs (if present)  : camera_trajectory.csv (+ slam_metadata.json)
 
-Verifies each subsystem's data is present and non-empty (a fast content check,
-not a full audit). The check logic lives in grabette_postprocess.checks.recording
+Verifies each subsystem's data is present and non-empty. Pass --decode-video
+to read all frames in the RGB videos and report decoder errors.
+The check logic lives in grabette_postprocess.checks.recording
 so it can be reused by the HF Space pipeline; this file is just the CLI.
 
 Usage:
@@ -29,7 +30,9 @@ from grabette_postprocess.episode_manager import find_episodes
 @click.option("-i", "--input_dir", "dataset_dir", required=True,
               type=click.Path(exists=True), help="Dataset directory to check")
 @click.option("-v", "--verbose", is_flag=True, help="Show per-episode info lines too")
-def main(dataset_dir, verbose):
+@click.option("--decode-video", is_flag=True,
+              help="Decode all RGB video frames to check for decoder errors")
+def main(dataset_dir, verbose, decode_video):
     """Check dataset health: Arducam video, depth-camera RGB-D/IMU, gripper angles, SLAM outputs."""
     dataset_dir = Path(dataset_dir).expanduser().absolute()
 
@@ -45,8 +48,8 @@ def main(dataset_dir, verbose):
 
     n_errors = n_warnings = n_ok = 0
     for ep_dir in episodes:
-        s = check_recording(ep_dir)
-        label = s["name"]
+        s = check_recording(ep_dir, decode_video=decode_video)
+        label = ep_dir.relative_to(dataset_dir).as_posix() if decode_video else s["name"]
         traj = f"  {s['trajectory']}" if "trajectory" in s else ""
 
         if s["errors"]:

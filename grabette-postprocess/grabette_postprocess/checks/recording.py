@@ -1,8 +1,8 @@
 """Raw-recording content check for the depth camera + Arducam rig (before SLAM).
 
 Deliberately minimal and cheap: it answers one question — *is the data the
-pipeline needs actually present and non-empty?* — without the expensive
-full-video decodes and count/drift heuristics an exhaustive audit would run.
+pipeline needs actually present and non-empty?* The default skips full-video
+decodes; callers can opt in to check for errors later in RGB streams.
 
 What it verifies:
   - SLAM inputs (all required):
@@ -51,13 +51,15 @@ def _samples(path: Path) -> list:
     return _load_json(path).get("samples", [])
 
 
-def _check_video(path: Path, label: str, status: dict, *, required: bool) -> None:
+def _check_video(
+    path: Path, label: str, status: dict, *, required: bool, decode_video: bool,
+) -> None:
     """Presence + non-empty + decodable check for one video.
 
     Cheap by design: it reads the container header (resolution + frame count) and
-    only decodes a single frame when the header omits the count — never the whole
-    stream. A missing/empty/corrupt file is an error when required, a warning
-    otherwise."""
+    only decodes a single frame when the header omits the count. With
+    decode_video enabled, count decoded frames across the whole stream. A
+    missing/empty/corrupt file is an error when required, a warning otherwise."""
     sink = status["errors"] if required else status["warnings"]
     if not path.is_file():
         sink.append(f"missing {path.name} ({label})")
@@ -69,7 +71,9 @@ def _check_video(path: Path, label: str, status: dict, *, required: bool) -> Non
         with av.open(str(path)) as container:
             stream = container.streams.video[0]
             w, h, n = stream.width, stream.height, stream.frames
-            if not n:  # header lacked a frame count — confirm ≥1 decodable frame
+            if decode_video:
+                n = sum(1 for _ in container.decode(stream))
+            elif not n:  # header lacked a frame count — confirm ≥1 decodable frame
                 for _ in container.decode(stream):
                     n = 1
                     break
@@ -82,20 +86,30 @@ def _check_video(path: Path, label: str, status: dict, *, required: bool) -> Non
     status["info"].append(f"{label} {w}x{h} {n}f")
 
 
-def _check_arducam(ep_dir: Path, status: dict) -> None:
+def _check_arducam(ep_dir: Path, status: dict, *, decode_video: bool) -> None:
     """Arducam observation camera (raw_video.mp4) — required for the dataset."""
-    _check_video(ep_dir / "raw_video.mp4", "arducam", status, required=True)
+    _check_video(
+        ep_dir / "raw_video.mp4", "arducam", status, required=True, decode_video=decode_video,
+    )
 
 
-def _check_dcam_cameras(ep_dir: Path, require_right: bool, status: dict) -> None:
+def _check_dcam_cameras(
+    ep_dir: Path, require_right: bool, status: dict, *, decode_video: bool,
+) -> None:
     """Depth-camera left video + its timestamps (SLAM inputs). The right camera is not a
     SLAM/dataset input, so it's only checked (non-fatally) when require_right."""
-    _check_video(resolve(ep_dir, "dcam_left.mp4"), "dcam_left", status, required=True)
+    _check_video(
+        resolve(ep_dir, "dcam_left.mp4"), "dcam_left", status,
+        required=True, decode_video=decode_video,
+    )
     lt = resolve(ep_dir, "dcam_left_timestamps.json")
     if not (lt.is_file() and _samples(lt)):
         status["errors"].append("dcam_left_timestamps.json missing or empty")
     if require_right:
-        _check_video(resolve(ep_dir, "dcam_right.mp4"), "dcam_right", status, required=False)
+        _check_video(
+            resolve(ep_dir, "dcam_right.mp4"), "dcam_right", status,
+            required=False, decode_video=decode_video,
+        )
 
 
 def _check_depth(ep_dir: Path, status: dict) -> None:
@@ -290,7 +304,9 @@ def _check_camera(ep_dir: Path, status: dict) -> None:
     status["info"].append(f"camera {describe_camera(meta)}")
 
 
-def check_recording(ep_dir: Path, require_right: bool | None = None) -> dict:
+def check_recording(
+    ep_dir: Path, require_right: bool | None = None, *, decode_video: bool = False,
+) -> dict:
     """Check one raw episode directory for content completeness, return a status
     dict.
 
@@ -307,6 +323,9 @@ def check_recording(ep_dir: Path, require_right: bool | None = None) -> dict:
     camera without a right stream is not reported as missing one. Pass False to
     force the check off for a caller that intentionally skips downloading the
     file (e.g. the Space); True forces it on.
+
+    decode_video: Decode all frames in the RGB videos being checked to report
+    decoder errors missed by the default header check.
     """
     ep_dir = Path(ep_dir)
     status = {"name": ep_dir.name, "errors": [], "warnings": [], "info": []}
@@ -314,8 +333,8 @@ def check_recording(ep_dir: Path, require_right: bool | None = None) -> dict:
     if require_right is None:
         require_right = _expects_right_stream(ep_dir)
 
-    _check_arducam(ep_dir, status)
-    _check_dcam_cameras(ep_dir, require_right, status)
+    _check_arducam(ep_dir, status, decode_video=decode_video)
+    _check_dcam_cameras(ep_dir, require_right, status, decode_video=decode_video)
     _check_depth(ep_dir, status)
     _check_seq_overlap(ep_dir, status)
     _check_imu(ep_dir, status)
