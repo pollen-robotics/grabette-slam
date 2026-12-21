@@ -349,10 +349,12 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
 
     # 3. register segments: Prim from the reference, cross edges first
     #    (best = most inliers); a bridge only when no cross edge reaches further.
-    adj: dict[tuple[str, int], list[tuple[Edge, bool]]] = {}
-    for e in edges:
-        adj.setdefault(e.a, []).append((e, False))
-        adj.setdefault(e.b, []).append((e, True))
+    #    Ties are broken by _edge_priority, never by object identity, so the
+    #    same inputs always give the same tree.
+    adj: dict[tuple[str, int], list[tuple[int, Edge, bool]]] = {}
+    for i, e in enumerate(edges):
+        adj.setdefault(e.a, []).append((i, e, False))
+        adj.setdefault(e.b, []).append((i, e, True))
     nodes = [(h, k) for h in names for k in range(len(segs[h]))]
     if not nodes:
         raise ValueError("no hand has a tracked segment")
@@ -362,15 +364,14 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
     heap: list = []
 
     def push(node):
-        for e, rev in adj.get(node, []):
+        for i, e, rev in adj.get(node, []):
             other = e.a if rev else e.b
             if other not in T_ref:
-                rank = 0 if e.kind == "cross" else 1
-                heapq.heappush(heap, (rank, -e.n, id(e), e, rev))
+                heapq.heappush(heap, (_edge_priority(e, node, other, i), e, rev))
 
     push(root)
     while heap:
-        _, _, _, e, rev = heapq.heappop(heap)
+        _, e, rev = heapq.heappop(heap)
         src, dst = (e.b, e.a) if rev else (e.a, e.b)
         if dst in T_ref:
             continue
@@ -462,6 +463,22 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
 
     return FusionResult(ref=root, hands=out, registration=registration, edges=edges,
                         seams=seams)
+
+
+def _edge_priority(e: Edge, src: tuple[str, int], dst: tuple[str, int], i: int) -> tuple:
+    """Heap key of the Prim registration: smaller is taken first.
+
+    Cross edges before bridges, then the most inliers. Then the link's quality:
+    a cross edge's median residual (rotation, then translation), a bridge's gap
+    between its two head samples (less head motion to ignore). Then the segment
+    ids and the edge's index, which only differ between distinct edges, so the
+    key is unique and the order never depends on memory addresses."""
+    if e.kind == "cross":
+        rank, quality = 0, (e.rot_med_deg, e.trans_med_m)
+    else:
+        rank, quality = 1, (e.gap_s, 0.0)
+    quality = tuple(float("inf") if np.isnan(q) else q for q in quality)
+    return (rank, -e.n, *quality, dst, src, i)
 
 
 def _pick_root(nodes, edges, ref):

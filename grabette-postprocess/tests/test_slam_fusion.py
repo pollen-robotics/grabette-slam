@@ -350,3 +350,43 @@ def test_reference_hand_never_tracked_falls_back_to_other_hand():
     res = fuse({"left": L, "right": R}, ref="left")
     assert res.ref == ("right", 0)
     assert (res.hands["right"].source == "slam").all()
+
+
+def _bridge_race(r_lost):
+    """Both hands lose tracking around frame 80: after the root L0 and its cross
+    edge to R0, two bridges (L0->L1, R0->R1) compete for the next registration;
+    the one taken first decides which hand's later segment comes via a cross edge."""
+    rng = np.random.default_rng(11)
+    L, _, _ = make_hand(rng, "L", lost=[(80, 90)])
+    R, _, _ = make_hand(rng, "R", lost=[r_lost])
+    return fuse({"left": L, "right": R}, ref="left")
+
+
+def test_bridge_tie_is_broken_by_segment_ids():
+    """Equal gaps (same lost frames): the tie goes to the smaller segment id."""
+    reg = _bridge_race((80, 90)).registration
+    assert reg[("left", 1)]["via"] == "bridge"
+    assert reg[("right", 1)] == {**reg[("right", 1)], "via": "cross", "from": ["left", 1]}
+
+
+def test_shorter_bridge_is_taken_first():
+    """R's gap is shorter: its bridge wins, and L1 comes via a cross edge."""
+    reg = _bridge_race((80, 86)).registration
+    assert reg[("right", 1)]["via"] == "bridge"
+    assert reg[("left", 1)] == {**reg[("left", 1)], "via": "cross", "from": ["right", 1]}
+
+
+def test_fusion_is_deterministic():
+    """Same inputs, same output, whatever the objects' memory layout."""
+    rng = np.random.default_rng(12)
+    L, _, _ = make_hand(rng, "L", lost=[(50, 55), (80, 90), (140, 143)])
+    R, _, _ = make_hand(rng, "R", lost=[(80, 90), (120, 124)])
+    runs = []
+    for k in range(5):
+        _ = [object() for _ in range(1000 * k)]   # shift the heap's allocations
+        res = fuse({"left": L, "right": R}, ref="left")
+        runs.append((res.registration, {h: f.T_ref_S for h, f in res.hands.items()}))
+    for reg, poses in runs[1:]:
+        assert repr(reg) == repr(runs[0][0])     # repr: nan != nan in a plain ==
+        for h in poses:
+            assert np.array_equal(poses[h], runs[0][1][h])
