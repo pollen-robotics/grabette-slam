@@ -296,6 +296,10 @@ def _fuse_recording(item):
     seams = [(s.get(f"{k}_deg", 0.0), s.get(f"{k}_mm", 0.0))
              for s in report.get("seams", []) for k in ("before", "after")
              if f"{k}_deg" in s]
+    lag = report.get("cube_lag") or {}
+    if lag:
+        parts.append(f"cube_lag {1000 * lag['value_s']:.0f} ms"
+                     + ("" if lag["estimated"] else f" ({lag['reason']})"))
     tags = fusion_tags(report)
     line = f"  ✓ {ep_id}: fused — {'; '.join(parts)}"
     if seams:

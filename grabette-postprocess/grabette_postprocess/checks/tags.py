@@ -12,8 +12,9 @@ Three sources, mirroring the check phases:
                           → TAG_TRAJ_WITH_JUMPS (path riddled with relocalization
                                                  jumps, even when tracking is high)
   - ArUco fusion (casquette recordings, see fusion_tags)
-                          → TAG_FUSION_FAILED, {hand}_pose_unregistered,
-                            {hand}_pose_held, {hand}_pose_unanchored
+                          → TAG_FUSION_FAILED, TAG_CLOCK_OFFSET,
+                            {hand}_pose_unregistered, {hand}_pose_held,
+                            {hand}_pose_unanchored
 
 Auto-derived only — there is no manual tagging path.
 """
@@ -26,6 +27,13 @@ TAG_FIXED_GRIPPER = "fixed_gripper"
 TAG_TRACKING_LOST = "tracking_lost"
 TAG_TRAJ_WITH_JUMPS = "traj_with_jumps"
 TAG_FUSION_FAILED = "aruco_fusion_failed"
+TAG_CLOCK_OFFSET = "clock_offset"
+
+# Gap between the estimated cube lag and the default one above which the
+# devices' clocks are taken to disagree (the default holds when their NTP
+# agrees; one session of 17/12/2026 was 60 ms off, the recordings of a session
+# within about 6 ms of each other).
+CLOCK_OFFSET_S = 0.02
 
 # Tracked-frame percentage below which SLAM lost the camera over too much of the
 # episode (matches the "Low tracking" trajectory warning threshold).
@@ -96,7 +104,11 @@ def fusion_tags(report: dict | None) -> list[str]:
     (FusionResult.report()), stable-ordered. Hand tags carry the hand prefix.
 
     None (fusion failed) → `aruco_fusion_failed`: every arm keeps its raw SLAM
-    poses, each in its own world. Per hand:
+    poses, each in its own world.
+    `clock_offset`: the cube lag estimated for the recording is more than
+    CLOCK_OFFSET_S away from the default, so the devices' clocks disagree (NTP).
+    The fusion used the estimated lag; the tag points at the devices to fix.
+    Per hand:
       - `{hand}_pose_unregistered`: no cube links the hand to the reference, so
         its poses are NOT in the common frame (hand-to-hand geometry unusable).
       - `{hand}_pose_held`: some frames had no estimate at all and hold the
@@ -108,6 +120,9 @@ def fusion_tags(report: dict | None) -> list[str]:
     if report is None:
         return [TAG_FUSION_FAILED]
     tags: list[str] = []
+    lag = report.get("cube_lag") or {}
+    if lag.get("estimated") and abs(lag["value_s"] - lag["default_s"]) > CLOCK_OFFSET_S:
+        tags.append(TAG_CLOCK_OFFSET)
     for hand, h in sorted(report.get("hands", {}).items()):
         src = h.get("sources", {})
         if src.get("unregistered"):

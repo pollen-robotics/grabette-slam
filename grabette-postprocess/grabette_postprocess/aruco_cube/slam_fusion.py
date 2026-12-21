@@ -36,6 +36,11 @@ remains at the seams; seam sizes are reported as a quality signal):
     unregistered the hand has no link to the reference at all: raw SLAM poses,
                  left in that hand's own world (NOT the common frame)
 
+The cube lag (casquette time of a grabette frame) depends on the devices'
+clocks, which can drift apart between sessions: `estimate_cube_lag` finds it
+per recording as the lag that minimises the hand-to-hand residual, and
+`fuse_recording` uses it unless a fixed lag is given.
+
 Pure numpy/scipy, no IO: `fuse()` takes arrays on a common clock. See
 `fuse_episode` / the CLI at the bottom for the recording-directory wrapper, and
 ARUCO_CUBE_MERGE_DESIGN.md for the frame conventions.
@@ -43,7 +48,7 @@ ARUCO_CUBE_MERGE_DESIGN.md for the frame conventions.
 from __future__ import annotations
 
 import heapq
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
@@ -124,25 +129,33 @@ def sample_poses(t_src: np.ndarray, T_src: np.ndarray, t_query: np.ndarray,
     A query is valid when it falls within `exact_tol` of a source sample, or
     between two source samples at most `max_gap` apart (no extrapolation).
     `t_src` must be sorted. Returns (Q,4,4) poses (identity where invalid), (Q,) mask.
+    Vectorised: the same slerp / lerp as se3_interp, over every query at once.
     """
     t_query = np.atleast_1d(np.asarray(t_query, float))
-    out = np.tile(np.eye(4), (len(t_query), 1, 1))
-    ok = np.zeros(len(t_query), bool)
-    if len(t_src) == 0:
+    n, nq = len(t_src), len(t_query)
+    out = np.tile(np.eye(4), (nq, 1, 1))
+    ok = np.zeros(nq, bool)
+    if n == 0:
         return out, ok
+    t_src = np.asarray(t_src, float)
     j = np.searchsorted(t_src, t_query)
-    for q, (tq, jq) in enumerate(zip(t_query, j)):
-        # exact (or near-exact) hit on either neighbour
-        for k in (jq - 1, jq):
-            if 0 <= k < len(t_src) and abs(t_src[k] - tq) <= exact_tol:
-                out[q], ok[q] = T_src[k], True
-                break
-        if ok[q] or jq == 0 or jq == len(t_src):
-            continue
-        ta, tb = t_src[jq - 1], t_src[jq]
-        if tb - ta <= max_gap:
-            out[q] = se3_interp(T_src[jq - 1], T_src[jq], (tq - ta) / (tb - ta))
-            ok[q] = True
+    lo, hi = np.clip(j - 1, 0, n - 1), np.clip(j, 0, n - 1)
+    # exact (or near-exact) hit on either neighbour, the earlier one first
+    hit_lo = (j > 0) & (np.abs(t_src[lo] - t_query) <= exact_tol)
+    hit_hi = ~hit_lo & (j < n) & (np.abs(t_src[hi] - t_query) <= exact_tol)
+    out[hit_lo], out[hit_hi] = T_src[lo[hit_lo]], T_src[hi[hit_hi]]
+    # otherwise between two samples at most max_gap apart
+    mid = ~hit_lo & ~hit_hi & (j > 0) & (j < n)
+    mid[mid] = (t_src[hi[mid]] - t_src[lo[mid]]) <= max_gap
+    if mid.any():
+        Ta, Tb = T_src[lo[mid]], T_src[hi[mid]]
+        ta, tb = t_src[lo[mid]], t_src[hi[mid]]
+        a = ((t_query[mid] - ta) / (tb - ta))[:, None]
+        Ra = Ta[:, :3, :3]
+        dR = Rot.from_matrix(np.swapaxes(Ra, 1, 2) @ Tb[:, :3, :3]).as_rotvec()
+        out[mid, :3, :3] = Ra @ Rot.from_rotvec(a * dR).as_matrix()
+        out[mid, :3, 3] = (1 - a) * Ta[:, :3, 3] + a * Tb[:, :3, 3]
+    ok = hit_lo | hit_hi | mid
     return out, ok
 
 
@@ -221,6 +234,11 @@ class HandTrack:
     cube_lag: float = 0.04
 
 
+# Fallback cube lag, when it cannot be estimated (one hand, cubes never seen
+# together): measured on recordings whose devices' clocks agreed.
+CUBE_LAG_DEFAULT = 0.04
+
+
 @dataclass
 class Edge:
     a: tuple[str, int]            # (hand, segment index)
@@ -253,6 +271,7 @@ class FusionResult:
     registration: dict[tuple[str, int], dict]   # segment -> {via, edge summary}
     edges: list[Edge] = field(default_factory=list)
     seams: list[dict] = field(default_factory=list)  # per filled run, see _correct_seams
+    cube_lag: dict = field(default_factory=dict)     # set by fuse_recording
 
     def report(self) -> dict:
         def counts(src):
@@ -265,6 +284,7 @@ class FusionResult:
                          sorted(self.registration.items())],
             "edges": [e.summary() for e in self.edges],
             "seams": self.seams,
+            "cube_lag": self.cube_lag,
         }
 
 
@@ -507,6 +527,116 @@ def _pick_root(nodes, edges, ref):
     return max(cands, key=score)
 
 
+# ------------------------------------------------------------ cube lag estimate
+
+def hand_to_hand_residual(hands: dict[str, HandTrack], poses: dict[str, np.ndarray], *,
+                          cube_max_gap: float = 0.07, pair_max_gap: float = 0.07
+                          ) -> list[tuple[str, str, np.ndarray, np.ndarray, np.ndarray]]:
+    """Per pair of hands, the fused relative pose against the cubes' one.
+
+    poses: per hand, (N,4,4) poses of hands[h].t in ONE common world. On the
+    first hand's frames where both cubes are seen at the same casquette instant
+    tau = t - cube_lag:
+
+        X_poses = inverse(T_W<-Sa(t)) @ T_W<-Sb(tau + lag_b)
+        X_cubes = T_Sa<-cube_a @ inverse(T_C<-cube_a) @ T_C<-cube_b @ inverse(T_Sb<-cube_b)
+
+    Returns [(a, b, idx, rot_deg, trans_m)]: idx the frames of a, and the
+    pose_dist of the two. About 2 deg / 15 mm on good data (cube, extrinsic and
+    sync noise); it grows with a sync error, a drift or a wrong registration.
+    """
+    names = list(hands)
+    out = []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            ha, hb = hands[a], hands[b]
+            tau = ha.t - ha.cube_lag
+            Ca, oka = sample_poses(ha.cube_t, ha.T_C_cube, tau, cube_max_gap)
+            Cb, okb = sample_poses(hb.cube_t, hb.T_C_cube, tau, cube_max_gap)
+            Pb, okp = sample_poses(hb.t, poses[b], tau + hb.cube_lag, pair_max_gap)
+            idx = np.flatnonzero(oka & okb & okp)
+            X_poses = inv(poses[a][idx]) @ Pb[idx]
+            X_cubes = ha.T_S_cube @ inv(Ca[idx]) @ Cb[idx] @ inv(hb.T_S_cube)
+            r, t = pose_dist(X_poses, X_cubes) if len(idx) else (np.zeros(0), np.zeros(0))
+            out.append((a, b, idx, r, t))
+    return out
+
+
+def estimate_cube_lag(hands: dict[str, HandTrack], ref: str | None = None, *,
+                      lo: float = -0.2, hi: float = 0.4, coarse_step: float = 0.025,
+                      fine_step: float = 0.005, min_samples: int = 50,
+                      **fuse_kw) -> dict:
+    """The cube lag, common to every hand, that best fits this recording.
+
+    The lag is the casquette time of a grabette frame. It holds the sensors'
+    timestamping latencies (stable) and the offset between the devices' clocks,
+    which moves when their NTP does (17/12/2026: 48 ms then 101 ms in two
+    sessions of one day). A wrong lag pairs each hand pose with the cube seen at
+    another instant: the fused hands then disagree with the cubes.
+
+    So each candidate lag is fused, and scored by the median hand-to-hand
+    rotation residual (hand_to_hand_residual). Coarse sweep over [lo, hi], then
+    a fine one around the best, refined by a parabola through the minimum and
+    its two neighbours. On real data the minimum is sharp (about 6 ms apart
+    between the recordings of one session).
+
+    Returns {"estimated": bool, "value_s", "reason"?, "rot_med_deg"?,
+    "trans_med_mm"?, "samples"?, "curve_deg": {lag in ms: residual}}. Not
+    estimated (value_s = CUBE_LAG_DEFAULT) with fewer than two hands, fewer
+    than min_samples frames with both cubes seen, or the best lag on the edge of
+    [lo, hi] (no minimum inside the range).
+    """
+    curve: dict[float, tuple] = {}
+
+    def score(lag):
+        lag = round(float(lag), 4)
+        if lag not in curve:
+            hs = {h: replace(hd, cube_lag=lag) for h, hd in hands.items()}
+            res = fuse(hs, ref=ref, **fuse_kw)
+            usable = [h for h in hs if not (res.hands[h].source == "unregistered").all()]
+            pairs = hand_to_hand_residual({h: hs[h] for h in usable},
+                                          {h: res.hands[h].T_ref_S for h in usable})
+            r = np.concatenate([p[3] for p in pairs]) if pairs else np.zeros(0)
+            t = np.concatenate([p[4] for p in pairs]) if pairs else np.zeros(0)
+            curve[lag] = ((float(np.median(r)), float(1000 * np.median(t)), len(r))
+                          if len(r) >= min_samples else None)
+        return curve[lag]
+
+    def result(**kw):
+        return {**kw, "curve_deg": {f"{1000 * k:.0f}": round(v[0], 3)
+                                    for k, v in sorted(curve.items()) if v}}
+
+    def fallback(reason):
+        return result(estimated=False, value_s=CUBE_LAG_DEFAULT, reason=reason)
+
+    if len(hands) < 2:
+        return fallback("one hand: no hand-to-hand residual")
+    coarse = np.arange(lo, hi + coarse_step / 2, coarse_step)
+    scored = [(lag, score(lag)) for lag in coarse]
+    scored = [(lag, v) for lag, v in scored if v is not None]
+    if not scored:
+        return fallback(f"fewer than {min_samples} frames with both cubes seen")
+    best = min(scored, key=lambda x: x[1][0])[0]
+    if best <= lo + 1e-9 or best >= hi - 1e-9:
+        return fallback(f"no minimum inside [{1000 * lo:.0f}, {1000 * hi:.0f}] ms")
+    fine = np.arange(best - coarse_step, best + coarse_step + fine_step / 2, fine_step)
+    pts = [(lag, score(lag)) for lag in fine]
+    pts = [(round(float(lag), 4), v[0]) for lag, v in pts if v is not None]
+    xs, ys = np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+    i = int(np.argmin(ys))
+    value = float(xs[i])
+    if 0 < i < len(xs) - 1:
+        a, b, _ = np.polyfit(xs[i - 1:i + 2], ys[i - 1:i + 2], 2)
+        if a > 0:
+            value = float(np.clip(-b / (2 * a), xs[i - 1], xs[i + 1]))
+    value = round(value, 3)
+    at = score(value)
+    if at is None:      # the vertex lag lost the min_samples frames: keep the grid's best
+        value, at = float(xs[i]), score(xs[i])
+    return result(estimated=True, value_s=value, rot_med_deg=round(at[0], 3),
+                  trans_med_mm=round(at[1], 2), samples=at[2])
+
+
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return segments(~np.asarray(mask, bool))
 
@@ -583,7 +713,7 @@ def _align_one(T_out, src, hd: HandTrack, s0: int, s1: int, max_gap: float,
 
 def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
                    calibs: dict | None = None, urdfs: dict | None = None,
-                   intrinsics=None, cube_lag: float = 0.04, write: bool = True,
+                   intrinsics=None, cube_lag: float | None = None, write: bool = True,
                    verbose: bool = True, **fuse_kw) -> FusionResult:
     """Fuse the SLAM trajectories of one synchronized recording.
 
@@ -596,6 +726,9 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
         the side-prefixed model names of grabette_names, like the vendored ones
         (frames `<s>_dcam_left` / `<s>_aruco`, s = l / r): arms are 'left' /
         'right'.
+    cube_lag: seconds, the same for every arm; None (default) estimates it
+        for this recording (estimate_cube_lag), CUBE_LAG_DEFAULT when it cannot.
+        The result's `cube_lag` (report key too) says which lag was used and how.
     Every clock is put on the first arm's via capture_started_utc, and the
     casquette frame times are read, exactly as in build_dataset_multi (shared
     helpers in episode_files). Cube detections on decoded frames past the
@@ -650,9 +783,16 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
             lost=df["is_lost"].astype(bool).to_numpy(),
             T_S_cube=frame_from_urdf(str(urdf), model_names.frame(s, "dcam_left"),
                                      model_names.frame(s, "aruco")),
-            cube_t=cas_ts[fr], T_C_cube=T_C_cube, cube_lag=cube_lag)
+            cube_t=cas_ts[fr], T_C_cube=T_C_cube)
 
+    if cube_lag is None:
+        lag_info = estimate_cube_lag(hands, ref=ref, **fuse_kw)
+    else:
+        lag_info = {"estimated": False, "value_s": float(cube_lag), "reason": "fixed"}
+    lag_info["default_s"] = CUBE_LAG_DEFAULT
+    hands = {h: replace(hd, cube_lag=lag_info["value_s"]) for h, hd in hands.items()}
     res = fuse(hands, ref=ref, **fuse_kw)
+    res.cube_lag = lag_info
     report = res.report()
     if write:
         for side in names:
@@ -666,6 +806,8 @@ def fuse_recording(arms: dict, casquette_dir, *, ref: str | None = None,
         (casq / REPORT_JSON).write_text(json.dumps(
             {**report, "arms": {k: str(v) for k, v in arms.items()}}, indent=1))
     if verbose:
+        how = "estimated" if lag_info["estimated"] else lag_info["reason"]
+        print(f"cube_lag {1000 * lag_info['value_s']:.0f} ms ({how})")
         for side, h in report["hands"].items():
             print(f"{side}: " + ", ".join(f"{k}={v}" for k, v in h["sources"].items() if v))
         for s in report["segments"]:
@@ -680,7 +822,8 @@ def main() -> None:
     ap.add_argument("recording", help="dir with left/, right/ and casquette/ subdirs "
                     "(a missing hand is skipped)")
     ap.add_argument("--ref", default=None, help="reference hand (default: left if present)")
-    ap.add_argument("--cube-lag", type=float, default=0.04)
+    ap.add_argument("--cube-lag", type=float, default=None,
+                    help="cube lag in seconds (default: estimated for the recording)")
     ap.add_argument("--dry-run", action="store_true", help="report only, write nothing")
     a = ap.parse_args()
     from pathlib import Path

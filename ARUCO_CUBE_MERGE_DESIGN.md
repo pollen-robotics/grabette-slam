@@ -82,8 +82,12 @@ is a per-cube gate.
 
 1. **Casquette IMU?** → Tier-1 feasibility (VIO vs mono).
 2. **Typical gap duration** in real failures → whether Tier 0 suffices.
-3. **Time sync residual** casquette↔grabette → NTP in place; quantify via
-   `check_image_trajectory` lag.
+3. **Time sync residual** casquette↔grabette → the cube lag holds the sensors'
+   latencies (stable) and the devices' clock offset, which moves when their NTP
+   does (17/12/2026: 48 then 101 ms in two sessions of one day). `fuse_recording`
+   now estimates it per recording (`estimate_cube_lag`: the lag minimising the
+   hand-to-hand residual; 40 ms fallback) and tags `clock_offset` beyond 20 ms
+   of the default.
 4. **SLAM output frame** (`oak_l` vs `orbbec_l` optical) → confirm from sample trajectory + calib.
 5. **Left grabette URDF** `aruco_frame` (mirrored extrinsic).
 

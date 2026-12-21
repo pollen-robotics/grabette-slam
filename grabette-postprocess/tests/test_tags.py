@@ -77,6 +77,19 @@ def test_fusion_tags():
                        ) == ["left_pose_unanchored"]
 
 
+def test_fusion_tags_clock_offset():
+    from grabette_postprocess.checks.tags import TAG_CLOCK_OFFSET, fusion_tags
+    hands = {"left": {"sources": {"slam": 10}}}
+
+    def lag(value, estimated=True):
+        return {"hands": hands, "cube_lag": {"estimated": estimated, "value_s": value,
+                                             "default_s": 0.04, "reason": "fixed"}}
+    assert fusion_tags(lag(0.101)) == [TAG_CLOCK_OFFSET]
+    assert fusion_tags(lag(0.015)) == [TAG_CLOCK_OFFSET]
+    assert fusion_tags(lag(0.048)) == []
+    assert fusion_tags(lag(0.101, estimated=False)) == []   # a fixed lag says nothing
+
+
 def test_with_fused_tracking():
     from grabette_postprocess.checks.tags import (TAG_FIXED_GRIPPER, TAG_TRACKING_LOST,
                                                   TAG_TRAJ_WITH_JUMPS, with_fused_tracking)

@@ -289,6 +289,14 @@ def test_fuse_recording_clocks_and_csv(tmp_path, monkeypatch):
     assert df.is_lost[80:110].all()                  # raw flag kept
     rep = json.loads((tmp_path / "casquette" / REPORT_JSON).read_text())
     assert rep["hands"]["right"]["sources"]["cube_direct"] == 30
+    lag = rep["cube_lag"]                            # estimated: clocks agree here
+    assert lag["estimated"] and lag["value_s"] == pytest.approx(LAG, abs=0.003)
+    assert lag["default_s"] == 0.04
+
+    res = fuse_recording({"left": tmp_path / "left", "right": tmp_path / "right"},
+                         tmp_path / "casquette", cube_lag=0.05, write=False, verbose=False)
+    assert res.cube_lag == {"estimated": False, "value_s": 0.05, "reason": "fixed",
+                            "default_s": 0.04}
 
 
 def test_hand_without_any_link_keeps_raw_slam():
@@ -390,3 +398,38 @@ def test_fusion_is_deterministic():
         assert repr(reg) == repr(runs[0][0])     # repr: nan != nan in a plain ==
         for h in poses:
             assert np.array_equal(poses[h], runs[0][1][h])
+
+
+def _shift_casquette_clock(hand, d):
+    """The casquette clock d seconds ahead: every cube stamp + d, so the lag
+    that pairs a grabette frame with its cube becomes LAG - d."""
+    hand.cube_t = hand.cube_t + d
+    return hand
+
+
+def test_estimate_cube_lag_finds_a_clock_offset():
+    from grabette_postprocess.aruco_cube.slam_fusion import estimate_cube_lag
+    rng = np.random.default_rng(13)
+    L, _, _ = make_hand(rng, "L")
+    R, _, _ = make_hand(rng, "R", lost=[(80, 110)])
+    hands = {"left": _shift_casquette_clock(L, -0.06),
+             "right": _shift_casquette_clock(R, -0.06)}
+    est = estimate_cube_lag(hands, ref="left")
+    assert est["estimated"] and est["value_s"] == pytest.approx(LAG + 0.06, abs=0.003)
+    assert est["rot_med_deg"] < 0.5
+    assert len(est["curve_deg"]) > 20
+    # the fusion at the default lag is off; at the estimated one it is exact
+    assert est["curve_deg"]["50"] > 5 * est["rot_med_deg"]
+
+
+def test_estimate_cube_lag_falls_back_without_a_pair():
+    from grabette_postprocess.aruco_cube.slam_fusion import CUBE_LAG_DEFAULT, estimate_cube_lag
+    rng = np.random.default_rng(14)
+    R, _, _ = make_hand(rng, "R")
+    est = estimate_cube_lag({"right": R})
+    assert not est["estimated"] and est["value_s"] == CUBE_LAG_DEFAULT
+    assert "one hand" in est["reason"]
+    L, _, _ = make_hand(rng, "L", cube_hidden=[(0.0, 100.0)])   # left cube never seen
+    est = estimate_cube_lag({"left": L, "right": R}, ref="left", coarse_step=0.1)
+    assert not est["estimated"] and est["value_s"] == CUBE_LAG_DEFAULT
+    assert "both cubes" in est["reason"]
