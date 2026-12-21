@@ -311,11 +311,11 @@ def test_hand_without_any_link_keeps_raw_slam():
 
 
 def test_unregistered_segment_not_anchored_on_lone_cube_frames():
-    """Left cube seen on only a couple of instants: too few for a cross edge.
-    Those instants must not become lone `cube_direct` anchors for tracked
+    """Left cube seen on a single instant: below min_cross for a cross edge.
+    That instant must not become a lone `cube_direct` anchor for tracked
     frames; the right hand stays unregistered (raw SLAM)."""
     rng = np.random.default_rng(13)
-    L, _, _ = make_hand(rng, "L", cube_hidden=[(0, 3.0), (3.06, 99)])
+    L, _, _ = make_hand(rng, "L", cube_hidden=[(0, 3.0), (3.01, 99)])
     R, _, _ = make_hand(rng, "R")
     res = fuse({"left": L, "right": R}, ref="left")
     assert res.registration[("right", 0)]["via"] == "unregistered"
@@ -433,3 +433,22 @@ def test_estimate_cube_lag_falls_back_without_a_pair():
     est = estimate_cube_lag({"left": L, "right": R}, ref="left", coarse_step=0.1)
     assert not est["estimated"] and est["value_s"] == CUBE_LAG_DEFAULT
     assert "both cubes" in est["reason"]
+
+
+def test_short_overlap_cross_edge_beats_a_bridge():
+    """L comes back (frame 90) 3 frames before R loses tracking (93): L1 and R0
+    share 3 instants. With min_cross 5 that is no edge, so L1 hangs on a bridge
+    across a moving head (approximate); by default the 3-instant cross edge
+    registers it exactly. R1 follows from L1 either way (its own gap is too
+    long for a bridge)."""
+    rng = np.random.default_rng(15)
+    L, true_L, wL = make_hand(rng, "L", lost=[(80, 90)])
+    R, _, _ = make_hand(rng, "R", lost=[(93, 120)])
+    old = fuse({"left": L, "right": R}, ref="left", min_cross=5)
+    assert old.registration[("left", 1)]["via"] == "bridge"
+    res = fuse({"left": L, "right": R}, ref="left")
+    reg = res.registration[("left", 1)]
+    assert (reg["via"], reg["from"], reg["n"]) == ("cross", ["right", 0], 3)
+    assert_close(res.hands["left"].T_ref_S[90:], wL[0] @ true_L[90:])
+    r, t = pose_dist(old.hands["left"].T_ref_S[90:], wL[0] @ true_L[90:])
+    assert t.max() > 0.005          # the bridge was off

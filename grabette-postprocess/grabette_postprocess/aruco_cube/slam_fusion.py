@@ -308,7 +308,7 @@ def _head_samples(h: HandTrack, s0: int, s1: int, cube_max_gap: float):
 def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
          cube_max_gap: float = 0.07, head_direct_gap: float = 0.07,
          head_interp_gap: float = 1.5, pose_interp_gap: float = 1.5,
-         bridge_max_gap: float = 0.5, min_cross: int = 5,
+         bridge_max_gap: float = 0.5, min_cross: int = 2,
          rot_thresh_deg: float = 8.0, trans_thresh_m: float = 0.05) -> FusionResult:
     """Register every SLAM segment of every hand into one world and fill gaps.
 
@@ -328,7 +328,12 @@ def fuse(hands: dict[str, HandTrack], ref: str | None = None, *,
         filled was < 0.5 s; beyond, an unseen motion is likely, so the segment
         is still chained (its own motion is exact, better than a frozen pose)
         but labelled `slam_unanchored` (tagged downstream).
-    min_cross: min inlier instants for a cross edge.
+    min_cross: min inlier instants for a cross edge. 2: a short overlap of the
+        two hands still beats a bridge, which joins two lone head samples
+        (16/12/2026: a 2-instant link is ~2.5 deg / 19 mm off the full overlap,
+        a bridge ~4.5 deg / 37 mm), and with 2 samples RANSAC still drops an
+        outlier pair (no inlier pair, no edge). 1 would accept an unchecked
+        single instant.
     """
     names = list(hands)
     ref = ref or names[0]
