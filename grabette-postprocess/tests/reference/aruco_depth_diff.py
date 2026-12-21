@@ -1,11 +1,12 @@
-"""Gate for the dcam depth move (2026-12-07, #42 D1): aruco_snapshot_after.json
-(2026-12-03 export) vs aruco_snapshot_d1.json (2026-12-07-dcam-depth export).
-Exit 1 on any unexplained difference.
+"""Gate for the dcam depth move (#42 D1, corrected 2026-12-10): aruco_snapshot_after.json
+(2026-12-03 export) vs aruco_snapshot_dcam_4p79.json (2026-12-10-dcam-depth export).
+Exit 1 on any unexplained difference. (aruco_snapshot_d1.json is the record of D1,
+2026-12-07-dcam-depth, 13.240 mm.)
 
-Both eyes of both hands moved by Z = Trans(0, 0, -0.013240) in their own frame
+Both eyes of both hands moved by Z = Trans(0, 0, -0.004790) in their own frame
 (new = old . Z), nothing else. Hence, exactly:
   frames: dcam_left / dcam_right = old . Z, every other frame identical;
-  T_dcam_left<-aruco(new) = Z^-1 . old (only z, +13.240 mm, in the eye frame);
+  T_dcam_left<-aruco(new) = Z^-1 . old (only z, +4.790 mm, in the eye frame);
   T_dcamL<-dcamR(new)     = Z^-1 . old . Z (the hand-to-hand pose of the eyes).
 
 Usage: python tests/reference/aruco_depth_diff.py   (paths relative to this file)
@@ -20,12 +21,12 @@ import numpy as np
 
 HERE = Path(__file__).parent
 TOL = 2e-12   # snapshots are rounded to 1e-12
-DEPTH = 0.013240
+DEPTH = 0.004790
 
 
 def main() -> int:
     a = json.loads((HERE / "aruco_snapshot_after.json").read_text())
-    b = json.loads((HERE / "aruco_snapshot_d1.json").read_text())
+    b = json.loads((HERE / "aruco_snapshot_dcam_4p79.json").read_text())
     A = lambda x: np.asarray(x, float)  # noqa: E731
     Z = np.eye(4)
     Z[2, 3] = -DEPTH
@@ -51,7 +52,7 @@ def main() -> int:
     if bad:
         print("UNEXPLAINED:\n  " + "\n  ".join(bad))
         return 1
-    print("PASS: only the dcam eyes moved, by -13.240 mm along their own z")
+    print(f"PASS: only the dcam eyes moved, by -{DEPTH * 1e3:.3f} mm along their own z")
     return 0
 
 

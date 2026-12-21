@@ -2,7 +2,7 @@
 
 1. The vendored URDFs hold exactly the registry's names (root link included),
    and are byte copies of the device repo's models (2026-12-03 export with the
-   dcam eyes moved -13.240 mm along their optical axis, 2026-12-07-dcam-depth).
+   dcam eyes moved -4.790 mm along their optical axis, 2026-12-10-dcam-depth).
 2. No code spells a model name: quoted literals of registry names or of the
    retired pre-prefix names only appear in grabette_names.py.
 """
@@ -21,11 +21,11 @@ from grabette_postprocess.aruco_cube import default_urdf_path
 PKG = Path(__file__).resolve().parents[1] / "grabette_postprocess"
 
 # sha256 of pollen-robotics/grabette packages/grabette/urdf/grabette_<hand>/robot.urdf
-# (branch refactor/grabette-side-names, = onshape_exports/2026-12-07-dcam-depth r_grabette /
-# l_grabette: the 2026-12-03 export + grabette-policy dcam_depth.py, #42 D1).
+# (branch fix/dcam-depth-4p79, = onshape_exports/2026-12-10-dcam-depth r_grabette /
+# l_grabette: the 2026-12-03 export + grabette-policy dcam_depth.py --depth 0.004790, #42 D1 corrected).
 SHA256 = {
-    "right": "e5d943de9ea53c4a986ab2162c1c98bf00b02819ea7870e3588e064f7c280403",
-    "left": "4a5f42db78800ef02b35b8799f8437507e622331c66b280e432d8efc11ed10e1",
+    "right": "7c817a9e6e0e73d5f8769eccd959dfc17473308d2f10801890c4856a52859df0",
+    "left": "7f250fd6ca6a814501aafd42707b61e8c36196d9341f9416b7450f92f7f975fc",
 }
 
 
