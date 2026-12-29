@@ -36,7 +36,10 @@ def test_rgb_encoder_config_accepts_vcodec():
 
 def test_create_takes_streaming_encoding():
     from lerobot.datasets import LeRobotDataset
-    assert "streaming_encoding" in inspect.signature(LeRobotDataset.create).parameters
+    params = inspect.signature(LeRobotDataset.create).parameters
+    assert "streaming_encoding" in params
+    # 0.7.1+: offline conversion must be able to block instead of dropping frames.
+    assert "encoder_drop_on_full" in params
 
 
 def test_lerobot_dataset_importable_from_submodule():

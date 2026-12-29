@@ -16,7 +16,7 @@ dependencies = [
     "click>=8.1,<9.0",
     "pandas>=2.0,<3.0",
     "pyarrow>=21.0,<30.0",
-    "lerobot[dataset]>=0.7.0,<0.8.0",
+    "lerobot[dataset]>=0.7.1,<0.8.0",
 ]
 
 [project.optional-dependencies]

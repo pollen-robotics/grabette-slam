@@ -337,7 +337,7 @@ viz = [
 requires-dist = [
     { name = "av", specifier = ">=15.0,<16.0" },
     { name = "click", specifier = ">=8.1,<9.0" },
-    { name = "lerobot", extras = ["dataset"], specifier = ">=0.7.0,<0.8.0" },
+    { name = "lerobot", extras = ["dataset"], specifier = ">=0.7.1,<0.8.0" },
     { name = "numpy", specifier = ">=1.26,<3.0" },
     { name = "opencv-contrib-python", specifier = ">=4.9,<6.0" },
     { name = "pandas", specifier = ">=2.0,<3.0" },

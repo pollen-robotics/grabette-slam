@@ -464,6 +464,9 @@ def build_dataset(
         # frame to disk as PNG and re-reading + re-encoding at save_episode(). The
         # PNG round-trip is the main cost of the "building dataset" step on CPU.
         streaming_encoding=True,
+        # Offline conversion has no real-time deadline: wait for a free encoder
+        # slot instead of dropping frames when the per-camera queue is full.
+        encoder_drop_on_full=False,
     )
 
     # Source recording name per saved episode, aligned with episode_index (0..N-1
@@ -870,6 +873,7 @@ def build_dataset_multi(
         rgb_encoder=RGBEncoderConfig(vcodec="h264"),
         depth_encoder=_depth_encoder() if with_depth else None,
         streaming_encoding=True,
+        encoder_drop_on_full=False,
     )
 
     # The reference timeline must be a SLAM arm (observers have no trajectory).
