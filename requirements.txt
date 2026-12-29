@@ -3,8 +3,9 @@
 # gradio[oauth] pulls itsdangerous/authlib, required by gr.LoginButton (HF OAuth).
 # @gr.render + gr.Timer + gr.skip() require >=6.0.
 gradio[oauth]>=6.0
-# <1.30: later 1.x follow the Hub's internal LFS redirect on Spaces and lose X-Repo-Commit (fixed in 2.6).
-huggingface_hub>=1.6,<1.30
+# >=2.6: 1.30-2.5 follow the Hub's internal LFS redirect on Spaces and lose X-Repo-Commit
+# (lerobot 0.7 needs >=1.31, so the old <1.30 pin is no longer an option).
+huggingface_hub>=2.6,<3.0
 # uvicorn: used to serve the FastAPI app (with Gradio mounted via gr.mount_gradio_app).
 uvicorn[standard]>=0.34
 # `spaces` satisfies Gradio's in-Space hot-reload watcher (SYSTEM=spaces) so it
