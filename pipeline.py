@@ -21,7 +21,7 @@ from grabette_postprocess.checks.sync import check_dcam_imu, check_image_traject
 
 BINARY = os.environ.get("VSLAM_BINARY", "/usr/local/bin/offline_vslam")
 
-# LeRobot's push_to_hub (v0.6.0) takes no token argument — it resolves the HF
+# LeRobot's push_to_hub (v0.6–0.7) takes no token argument — it resolves the HF
 # token from the process-global environment. Concurrent conversions run in
 # separate threads sharing os.environ, so two overlapping pushes would clobber
 # each other's token (wrong-account push / 401). Serialize the token-scoped push

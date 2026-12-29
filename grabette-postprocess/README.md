@@ -39,7 +39,7 @@ LeRobot v3 dataset/
 
 ## Setup
 
-Requires Python >= 3.12 (LeRobot 0.6's minimum) and [uv](https://docs.astral.sh/uv/).
+Requires Python >= 3.12 (LeRobot 0.7's minimum) and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync                  # add --extra viz for the Rerun visualizer

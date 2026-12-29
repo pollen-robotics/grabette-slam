@@ -4,19 +4,19 @@ version = "0.1.0"
 description = "Post-processing for GRABETTE: SLAM orchestration and LeRobot dataset generation"
 requires-python = ">=3.12"
 dependencies = [
-    "numpy",
-    "scipy",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.14,<2.0",
     # contrib (not plain opencv-python): aruco_cube needs cv2.aruco, contrib-only.
     # It is a strict superset of opencv-python, so convert.py / oak_slam.py are
-    # unaffected. NOTE: lerobot pulls opencv-python transitively; the two share the
-    # cv2/ install dir and can clobber — if cv2.aruco goes missing in a built env,
-    # add a uv override pinning both names to the contrib build.
-    "opencv-contrib-python",
-    "av",
-    "click",
-    "pandas",
-    "tqdm",
-    "lerobot[dataset]>=0.6.1,<0.7.0",
+    # unaffected. NOTE: lerobot pulls opencv-python-headless transitively; the two
+    # share the cv2/ install dir and can clobber — if cv2.aruco goes missing in a
+    # built env, add a uv override pinning both names to the contrib build.
+    "opencv-contrib-python>=4.9,<6.0",
+    "av>=15.0,<16.0",
+    "click>=8.1,<9.0",
+    "pandas>=2.0,<3.0",
+    "pyarrow>=21.0,<30.0",
+    "lerobot[dataset]>=0.7.1,<0.8.0",
 ]
 
 [project.optional-dependencies]
@@ -24,7 +24,7 @@ viz = [
     "rerun-sdk>=0.24.0,<0.34.0",
 ]
 test = [
-    "pytest>=8",
+    "pytest>=8,<10",
 ]
 
 [build-system]
