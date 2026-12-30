@@ -7,12 +7,33 @@ import math
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from grabette_postprocess.trajectory import (
+    idle_start_frames,
     interpolate_angles,
     quaternion_to_axis_angle,
     trajectory_to_poses,
 )
+
+_MONO = ["x", "y", "z", "ax", "ay", "az", "proximal", "distal"]
+_BIMANUAL = [f"{s}_{c}" for s in ("left", "right") for c in _MONO]
+
+
+@pytest.mark.parametrize("names, arm_col, value, lost_until, expected", [
+    (_BIMANUAL, "right_x", 0.01, 0, 17),       # translation onset at 20, margin 3
+    (_BIMANUAL, "left_az", 0.1, 0, 17),        # ~5.7 deg rotation
+    (_BIMANUAL, "left_distal", 0.1, 0, 17),    # finger
+    (_MONO, "x", 0.01, 0, 17),                 # single-arm names
+    (_BIMANUAL, "right_x", 0.002, 0, 0),       # below threshold: never moves
+    (_BIMANUAL, "right_x", 0.01, 25, 0),       # onset hidden by lost frames
+    (_MONO, "x", 0.01, 60, 0),                 # every frame lost
+])
+def test_idle_start_frames(names, arm_col, value, lost_until, expected):
+    action = np.zeros((60, len(names)))
+    action[20:, names.index(arm_col)] = value
+    lost = np.arange(60) < lost_until
+    assert idle_start_frames(action, lost, names) == expected
 
 
 def test_quaternion_identity_is_zero_rotvec():

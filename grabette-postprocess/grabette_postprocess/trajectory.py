@@ -64,6 +64,49 @@ def trajectory_to_poses(df: pd.DataFrame) -> np.ndarray:
     return poses
 
 
+def idle_start_frames(action: np.ndarray, lost: np.ndarray, names: list[str],
+                      pos_m: float = 0.005, rot_deg: float = 3.0,
+                      grip_rad: float = 0.05, margin_frames: int = 3) -> int:
+    """Number of leading idle frames of one episode (0 if it never moves).
+
+    Onset is the first tracked frame where ANY arm (an `{p}x … {p}distal` block
+    of the action `names`) crosses a threshold from its first tracked pose.
+    Lost frames are ignored for the reference pose and for onset. The returned
+    count is onset minus `margin_frames`, so those still frames stay in the episode.
+
+    Args:
+        action: (N, D) absolute actions; D is 8 per arm.
+        lost: (N,) tracking-lost flags; a frame is lost if any arm is lost.
+        names: action column names, e.g. `x … distal` or `left_x … right_distal`.
+        pos_m: onset translation (m): Euclidean distance of (x, y, z) from the
+            first tracked pose. Default 0.005 (5 mm).
+        rot_deg: onset rotation (deg): angle from the first tracked orientation.
+            Default 3.
+        grip_rad: onset finger motion (rad): largest absolute change of
+            `proximal` or `distal` from the first tracked angles. Default 0.05.
+        margin_frames: still frames kept immediately before onset, so the onset
+            stays in the episode. Default 3.
+
+    Returns:
+        Frames to drop from the start of the episode.
+    """
+    valid = ~np.asarray(lost, bool)
+    if not valid.any():
+        return 0
+    ref = int(np.argmax(valid))
+    moved = np.zeros(len(action), bool)
+    for p in [n[:-1] for n in names if n.endswith("x") and n[:-1] + "ax" in names]:
+        pos = action[:, [names.index(p + c) for c in ("x", "y", "z")]]
+        rot = Rotation.from_rotvec(action[:, [names.index(p + c) for c in ("ax", "ay", "az")]])
+        grip = action[:, [names.index(p + c) for c in ("proximal", "distal")]]
+        moved |= np.linalg.norm(pos - pos[ref], axis=1) > pos_m
+        moved |= np.degrees((rot * rot[ref].inv()).magnitude()) > rot_deg
+        moved |= np.abs(grip - grip[ref]).max(axis=1) > grip_rad
+    moved &= valid
+    moved[:ref] = False
+    return max(int(np.argmax(moved)) - margin_frames, 0) if moved.any() else 0
+
+
 def _load_angle_stream(data: dict) -> tuple[np.ndarray, np.ndarray]:
     """Return (cts_seconds, values) for the gripper joint-angle stream.
 
