@@ -32,23 +32,31 @@ def _write_video(path, n, w=128, h=96):
     vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
     assert vw.isOpened(), f"could not open VideoWriter for {path}"
     for i in range(n):
-        frame = np.full((h, w, 3), i * 30, dtype=np.uint8)  # distinct per frame
+        frame = np.full((h, w, 3), (i * 30) % 256, dtype=np.uint8)  # distinct per frame
         vw.write(frame)
     vw.release()
 
 
-def _make_episode(ep_dir):
+def _make_episode(ep_dir, n=N, idle=0):
     ep_dir.mkdir(parents=True)
-    _write_video(ep_dir / "raw_video.mp4", N)
-    _write_video(ep_dir / "oakd_left.mp4", N)
-    (ep_dir / "frame_timestamps.json").write_text(json.dumps(TS_MS))
+    ts_ms = TS_MS if n == N else [int(round(i * 1000 / 30)) for i in range(n)]
+    _write_video(ep_dir / "raw_video.mp4", n)
+    _write_video(ep_dir / "oakd_left.mp4", n)
+    (ep_dir / "frame_timestamps.json").write_text(json.dumps(ts_ms))
     (ep_dir / "oakd_left_timestamps.json").write_text(
-        json.dumps({"samples": [{"host_ms": t} for t in TS_MS]}))
+        json.dumps({"samples": [{"host_ms": t} for t in ts_ms]}))
     (ep_dir / "angle_data.json").write_text(json.dumps({"samples": [
-        {"cts": t, "value": [0.1 * i, 0.2 * i]} for i, t in enumerate(TS_MS)]}))
-    # trajectory: 4 tracked frames, moving along +x, identity rotation
-    rows = [[i, TS_MS[i] / 1000.0, "OK", 0, 0, 0.01 * i, 0.0, 0.0, 0, 0, 0, 1]
-            for i in range(N)]
+        {"cts": t, "value": (
+            [0.1 * i, 0.2 * i] if idle == 0 else
+            [0.0, 0.0] if i < idle else
+            [0.1 * (i - idle + 1), 0.2 * (i - idle + 1)])}
+        for i, t in enumerate(ts_ms)]}))
+    # trajectory: tracked frames, still for `idle` frames then moving along +x
+    rows = [[i, ts_ms[i] / 1000.0, "OK", 0, 0,
+             (0.01 * i if idle == 0 else
+              0.0 if i < idle else 0.01 * (i - idle + 1)),
+             0.0, 0.0, 0, 0, 0, 1]
+            for i in range(n)]
     pd.DataFrame(rows, columns=COLS).to_csv(ep_dir / "camera_trajectory.csv", index=False)
     return ep_dir
 
@@ -85,6 +93,44 @@ def test_build_dataset_roundtrip(tmp_path):
     np.testing.assert_allclose(action[:6], 0.0, atol=1e-5)  # first pose = origin+identity
     # no metadata, no calib, no OAK-only stream → the camera can't be told
     assert ds.meta.episodes[0]["depth_camera"] == "unknown"
+
+
+def test_build_dataset_trims_idle_start(tmp_path):
+    # 20 frames, still for 10: onset at 10, margin 3 → drop 7, keep 13.
+    ep = _make_episode(tmp_path / "ep0", n=20, idle=10)
+    root = tmp_path / "ds"
+    repo_id = "test/grabette_trim_idle"
+    build_dataset(repo_id, [ep], task="pick", fps=30, root=root, with_depth=False,
+                  trim_idle_start=True)
+
+    from lerobot.datasets import LeRobotDataset
+    ds = LeRobotDataset(repo_id, root=root)
+    assert ds.meta.total_frames == 13
+    first, last = ds[0], ds[12]
+    assert int(first["frame_index"]) == 0
+    np.testing.assert_allclose(float(first["timestamp"]), 0.0, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(first["action"]).ravel()[0], 0.0, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(last["action"]).ravel()[0], 0.10, atol=1e-5)
+
+
+def test_build_dataset_multi_trims_idle_start(tmp_path):
+    from grabette_postprocess.dataset import build_dataset_multi
+
+    # Right arm stays still; left arm onset at 10 → drop 7, keep 13.
+    groups = {"rec0": {
+        "left": _make_episode(tmp_path / "rec0" / "left", n=20, idle=10),
+        "right": _make_episode(tmp_path / "rec0" / "right", n=20, idle=20),
+    }}
+    root = tmp_path / "ds"
+    build_dataset_multi("test/grabette_trim_idle_multi", groups, ["left", "right"],
+                        task="pick", fps=30, root=root, with_depth=False,
+                        trim_idle_start=True)
+
+    from lerobot.datasets import LeRobotDataset
+    ds = LeRobotDataset("test/grabette_trim_idle_multi", root=root)
+    assert ds.meta.total_frames == 13
+    assert int(ds[0]["frame_index"]) == 0
+    np.testing.assert_allclose(float(ds[0]["timestamp"]), 0.0, atol=1e-5)
 
 
 # --- depth -----------------------------------------------------------------------

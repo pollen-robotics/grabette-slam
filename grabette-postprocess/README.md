@@ -155,7 +155,22 @@ uv run python scripts/pipeline/generate_dataset.py \
   --task "cup manipulation" \
   --root ~/lerobot_datasets
   # add --no-depth to leave the depth map out
+  # add --trim_idle_start to drop each episode's idle lead-in
 ```
+
+`--trim_idle_start` cuts each episode at motion onset: the first tracked frame
+where any arm moves past a threshold from its first tracked pose. A frame
+counts as onset if any of these is exceeded:
+
+- `--idle_pos_m` (default 0.005 m): Euclidean translation of the gripper pose
+- `--idle_rot_deg` (default 3°): rotation angle from the first tracked orientation
+- `--idle_grip_rad` (default 0.05 rad): largest change of either finger joint
+  (`proximal` or `distal`)
+
+`--idle_margin_frames` (default 3 frames) is the number of still frames kept
+immediately before that onset, so the start of the motion stays in the episode.
+Lost frames are ignored for the reference pose and for onset. If the episode
+never crosses a threshold, nothing is cut. See `idle_start_frames`.
 
 #### Dataset features
 

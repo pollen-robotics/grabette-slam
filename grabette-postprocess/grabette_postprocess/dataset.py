@@ -32,6 +32,7 @@ from grabette_postprocess.convert import fit_device_to_host_s
 from grabette_postprocess.pose_sources import FUSED_CSV, SOURCES
 from grabette_postprocess.episode_manager import find_trajectory_csv
 from grabette_postprocess.trajectory import (
+    idle_start_frames,
     load_trajectory_csv,
     trajectory_to_poses,
     interpolate_angles,
@@ -378,6 +379,11 @@ def build_dataset(
     depth_size: tuple[int, int] = DEPTH_SIZE,
     with_right: bool | None = None,
     with_imu: bool | None = None,
+    trim_idle_start: bool = False,
+    idle_pos_m: float = 0.005,
+    idle_rot_deg: float = 3.0,
+    idle_grip_rad: float = 0.05,
+    idle_margin_frames: int = 3,
 ):
     """Build LeRobot v3 dataset from processed episode directories.
 
@@ -416,6 +422,9 @@ def build_dataset(
             like dcam). None = only when every episode has it; True = always,
             skipping episodes without it; False = never.
         with_imu: add `imu` (see IMU_NAMES), same None/True/False rule.
+        trim_idle_start: drop each episode's idle lead-in (see idle_start_frames).
+        idle_pos_m, idle_rot_deg, idle_grip_rad, idle_margin_frames: onset
+            thresholds and pre-onset margin; see idle_start_frames.
 
     Every saved episode also gets a `depth_camera` column in the episodes
     metadata ("oakd", "gemini305", … or "unknown", see depth_camera_model).
@@ -499,6 +508,14 @@ def build_dataset(
         actions = _episode_actions(df, traj_ts, ep_dir)
         # Per-frame SLAM tracking-lost flag, aligned with the action rows.
         is_lost = df['is_lost'].astype(np.float32).values
+        if trim_idle_start:
+            cut = idle_start_frames(
+                actions, is_lost, FEATURES_BASE["action"]["names"],
+                idle_pos_m, idle_rot_deg, idle_grip_rad, idle_margin_frames)
+            if cut:
+                print(f"  Trimmed {cut} idle start frames")
+                actions, is_lost, traj_ts = actions[cut:], is_lost[cut:], traj_ts[cut:]
+                n_frames = len(traj_ts)
         imu_rows = _imu_at(imu, traj_ts) if with_imu else None
 
         # --- cam0: RPi video, nearest-by-timestamp frame selection ---
@@ -775,6 +792,11 @@ def build_dataset_multi(
     with_right: bool | None = None,
     with_imu: bool | None = None,
     fused: bool | None = None,
+    trim_idle_start: bool = False,
+    idle_pos_m: float = 0.005,
+    idle_rot_deg: float = 3.0,
+    idle_grip_rad: float = 0.05,
+    idle_margin_frames: int = 3,
 ):
     """Build a LeRobot v3 dataset with a uniform, role-prefixed schema for ONE OR
     MORE arms (roles). Mono is just the single-role case of this: a lone left
@@ -799,6 +821,8 @@ def build_dataset_multi(
     `unregistered`: still in its own SLAM world).
     A fused arm's `is_lost` is rewritten from its pose sources (fused_is_lost):
     frames the casquette filled are no longer lost.
+    trim_idle_start drops the idle lead-in of the aligned episode: a frame is
+    idle only when every SLAM arm is still (see idle_start_frames).
 
     groups: {episode_id: {role: arm_episode_dir}} — one entry per synchronized
         recording. A group missing any of `roles` is skipped (can't pair it).
@@ -928,6 +952,21 @@ def build_dataset_multi(
         if n_frames == 0:
             print(f"  Skipping {ep_id}: arms don't overlap in time")
             continue
+        if trim_idle_start:
+            idx = {r: _nearest_frame_indices(ref_ts, arms[r]["traj_ts"])
+                   for r in slam_roles}
+            action = np.concatenate(
+                [arms[r]["actions"][idx[r]] for r in slam_roles], axis=1)
+            lost = np.stack(
+                [arms[r]["is_lost"][idx[r]] > 0 for r in slam_roles],
+                axis=1).any(axis=1)
+            cut = idle_start_frames(
+                action, lost, features["action"]["names"],
+                idle_pos_m, idle_rot_deg, idle_grip_rad, idle_margin_frames)
+            if cut:
+                print(f"  Trimmed {cut} idle start frames")
+                ref_ts = ref_ts[cut:]
+                n_frames = len(ref_ts)
 
         # Per role: nearest indices into its trajectory + every video, on the
         # (trimmed) reference timeline shifted onto that arm's own clock. For the

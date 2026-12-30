@@ -27,7 +27,24 @@ from grabette_postprocess.checks.tags import episode_tags
 @click.option("--depth/--no-depth", default=True, show_default=True,
               help="Include the depth map (observation.images.dcam_depth, 12-bit "
                    "log-quantized HEVC; see dataset.DEPTH_QUANTIZATION)")
-def main(input_dir, repo_id, task, fps, image_height, image_width, root, depth):
+@click.option("--trim_idle_start", is_flag=True,
+              help="Drop each episode's idle lead-in, up to the first motion "
+                   "(5 mm, 3 deg, 0.05 rad, keeping 3 frames before onset)")
+@click.option("--idle_pos_m", type=float, default=0.005, show_default=True,
+              help="Idle-start onset: Euclidean translation of the gripper "
+                   "pose from the first tracked pose (m)")
+@click.option("--idle_rot_deg", type=float, default=3.0, show_default=True,
+              help="Idle-start onset: rotation angle from the first tracked "
+                   "orientation (deg)")
+@click.option("--idle_grip_rad", type=float, default=0.05, show_default=True,
+              help="Idle-start onset: largest change of either finger joint "
+                   "(proximal or distal) from the first tracked angles (rad)")
+@click.option("--idle_margin_frames", type=int, default=3, show_default=True,
+              help="Idle-start trim: still frames kept immediately before "
+                   "motion onset, so the onset stays in the episode")
+def main(input_dir, repo_id, task, fps, image_height, image_width, root, depth,
+         trim_idle_start, idle_pos_m, idle_rot_deg, idle_grip_rad,
+         idle_margin_frames):
     input_dir = Path(input_dir).expanduser().absolute()
 
     # Episode dirs that already carry a trajectory CSV (SLAM has run) and the
@@ -58,6 +75,11 @@ def main(input_dir, repo_id, task, fps, image_height, image_width, root, depth):
         root=Path(root) if root else None,
         tags_by_recording=tags_by_recording,
         with_depth=depth,
+        trim_idle_start=trim_idle_start,
+        idle_pos_m=idle_pos_m,
+        idle_rot_deg=idle_rot_deg,
+        idle_grip_rad=idle_grip_rad,
+        idle_margin_frames=idle_margin_frames,
     )
 
 
