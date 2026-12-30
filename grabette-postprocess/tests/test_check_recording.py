@@ -1,10 +1,13 @@
 """Tests for the raw-recording content gate (checks.recording).
 
 Targets the JSON/logic branches (imu, calib, gripper-motion) plus the
-end-to-end missing-file aggregation — no real video decode needed (missing
-files short-circuit before av.open).
+end-to-end missing-file aggregation and optional RGB video decode.
 """
 import json
+
+import av
+import numpy as np
+from click.testing import CliRunner
 
 from grabette_postprocess.checks.recording import (
     _check_calib,
@@ -184,3 +187,62 @@ def test_right_expected_when_metadata_absent(tmp_path):
 def test_explicit_require_right_false_still_overrides(tmp_path):
     st = check_recording(_episode(tmp_path, {"right_frames": 229}), require_right=False)
     assert not _right_warned(st)
+
+
+def test_full_video_decode_detects_late_corruption(tmp_path):
+    path = tmp_path / "raw_video.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=5)
+        stream.codec_context.width = 32
+        stream.codec_context.height = 32
+        stream.codec_context.pix_fmt = "yuv420p"
+        for value in (0, 85, 170):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((32, 32, 3), value, dtype=np.uint8), format="rgb24",
+            )
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+
+    healthy = check_recording(tmp_path, decode_video=True)
+    assert "arducam 32x32 3f" in healthy["info"]
+
+    # Keep the MP4 index valid and damage only the final encoded frame.
+    with av.open(str(path)) as container:
+        pos, size = [(p.pos, p.size) for p in container.demux(video=0) if p.size][-1]
+    with path.open("r+b") as video:
+        video.seek(pos)
+        video.write(bytes(size))
+
+    quick = check_recording(tmp_path)
+    assert "arducam 32x32 3f" in quick["info"]
+
+    audited = check_recording(tmp_path, decode_video=True)
+    assert any("raw_video.mp4 (arducam) is unreadable" in err for err in audited["errors"])
+    assert "arducam 32x32 3f" not in audited["info"]
+
+
+def test_full_video_decode_labels_nested_episodes(tmp_path, monkeypatch):
+    from scripts.checks import check_dataset
+
+    for capture in ("capture-a", "capture-b"):
+        episode = tmp_path / capture / "right"
+        episode.mkdir(parents=True)
+        (episode / "dcam_left.mp4").touch()
+
+    def recording(episode, *, decode_video):
+        errors = []
+        if decode_video and episode.parent.name == "capture-a":
+            errors.append("dcam_left.mp4 (dcam_left) is unreadable")
+        return {"name": episode.name, "errors": errors, "warnings": [], "info": []}
+
+    monkeypatch.setattr(check_dataset, "check_recording", recording)
+    runner = CliRunner()
+    result = runner.invoke(check_dataset.main, ["-i", str(tmp_path), "--decode-video"])
+    assert result.exit_code == 0
+    assert "ERROR capture-a/right" in result.output
+    assert "OK    capture-b/right" in result.output
+    assert "1/2 clean" in result.output
+
+    quick = runner.invoke(check_dataset.main, ["-i", str(tmp_path)])
+    assert quick.exit_code == 0
+    assert quick.output.count("OK    right") == 2

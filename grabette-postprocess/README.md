@@ -129,6 +129,9 @@ camera starts roughly level.
 # Dataset health: IMU sample counts, video metadata, flag obvious problems
 uv run python scripts/checks/check_dataset.py -i ~/data/dataset
 
+# Before conversion, also check for decoder errors throughout the RGB videos
+uv run python scripts/checks/check_dataset.py -i ~/data/dataset --decode-video
+
 # Camera-IMU synchronization (optical flow vs gyro). <20ms good, >50ms bad
 uv run python scripts/checks/check_sync.py -i ~/data/dataset/episode --plot sync.png
 
